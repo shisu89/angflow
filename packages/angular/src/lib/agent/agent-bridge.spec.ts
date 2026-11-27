@@ -18,6 +18,14 @@ vi.mock('@angflow/system', async (importOriginal) => {
   return { ...actual, getElementsToRemove: vi.fn(actual.getElementsToRemove) };
 });
 
+/** Wire a pan/zoom stub so a queued fitView can drain (the harness has no d3 instance). */
+function withPanZoom(flow: NgFlowService, setViewport: (...a: unknown[]) => Promise<boolean> = () => Promise.resolve(true)): void {
+  const store = (flow as unknown as { store: FlowStore }).store; // NgFlowService.store is private
+  store.width.set(800);
+  store.height.set(600);
+  store.panZoom.set({ setViewport, getViewport: () => ({ x: 0, y: 0, zoom: 1 }) } as never);
+}
+
 function makeNode(id: string, overrides: Partial<Node> = {}): Node {
   return { id, position: { x: 0, y: 0 }, data: {}, type: 'default', ...overrides };
 }
@@ -1434,8 +1442,9 @@ describe('AngflowAgentBridge', () => {
       const { bridge: b, newFlow: nf } = setupWithLayout(fakeLayout);
       const flow = nf();
       b.register('main', flow);
-      flow.setNodes([makeNode('a')]);
+      flow.setNodes([makeNode('a', { measured: { width: 100, height: 50 } })]);
       await flushed();
+      withPanZoom(flow);
       const spy = vi.spyOn(flow, 'fitView');
       await b.callTool('layout_nodes', { minZoom: 0.25 });
       expect(spy).toHaveBeenCalledWith(expect.objectContaining({ minZoom: 0.25 }));
@@ -2294,6 +2303,7 @@ describe('AngflowAgentBridge — bulk payload caps', () => {
         bridge.register('main', flow);
         flow.setNodes([makeNode('a', { width: 100, height: 50 })]);
         await flushed();
+        stubPanZoom(flow, vi.fn().mockResolvedValue(true));
         const spy = vi.spyOn(flow, tool === 'fit_view' ? 'fitView' : 'fitBounds').mockResolvedValue(true);
         const params = tool === 'fit_view' ? { padding } : { bounds: { x: 0, y: 0, width: 100, height: 100 }, padding };
         const promise = bridge.callTool(tool, params);
@@ -2334,8 +2344,8 @@ describe('AngflowAgentBridge — bulk payload caps', () => {
       const flow = newFlow();
       bridge.register('main', flow);
       flow.setNodes([
-        makeNode('a', { width: 100, height: 50 }),
-        makeNode('b', { position: { x: 300, y: 0 }, width: 100, height: 50 }),
+        makeNode('a', { width: 100, height: 50, measured: { width: 100, height: 50 } }),
+        makeNode('b', { position: { x: 300, y: 0 }, width: 100, height: 50, measured: { width: 100, height: 50 } }),
       ]);
       await flushed();
       stubPanZoom(flow, vi.fn().mockResolvedValue(false));
@@ -2347,7 +2357,7 @@ describe('AngflowAgentBridge — bulk payload caps', () => {
       const { bridge, newFlow } = setup();
       const flow = newFlow();
       bridge.register('main', flow);
-      flow.setNodes([makeNode('a', { width: 100, height: 50 }), makeNode('b', { position: { x: 100000, y: 0 }, width: 100, height: 50 })]);
+      flow.setNodes([makeNode('a', { width: 100, height: 50, measured: { width: 100, height: 50 } }), makeNode('b', { position: { x: 100000, y: 0 }, width: 100, height: 50, measured: { width: 100, height: 50 } })]);
       await flushed();
       stubPanZoom(flow, vi.fn().mockResolvedValue(false));
       const res = (await bridge.callTool('fit_view', { duration: 500, minZoom: 0.5 })) as { zoom: number; clamped: boolean; ended: boolean };
@@ -2360,14 +2370,14 @@ describe('AngflowAgentBridge — bulk payload caps', () => {
       const { bridge, newFlow } = setup();
       const flow = newFlow();
       bridge.register('main', flow);
-      flow.setNodes([makeNode('a', { width: 100, height: 50 })]);
+      flow.setNodes([makeNode('a', { width: 100, height: 50, measured: { width: 100, height: 50 } })]);
       await flushed();
       let finish!: (ended: boolean) => void;
       stubPanZoom(flow, () => new Promise<boolean>((r) => (finish = r)));
       const expected = flow.measureFitView({})!.zoom;
       const call = bridge.callTool('fit_view', { duration: 500 });
       await Promise.resolve();
-      flow.setNodes([makeNode('a', { width: 100, height: 50 }), makeNode('far', { position: { x: 50000, y: 0 }, width: 100, height: 50 })]);
+      flow.setNodes([makeNode('a', { width: 100, height: 50, measured: { width: 100, height: 50 } }), makeNode('far', { position: { x: 50000, y: 0 }, width: 100, height: 50, measured: { width: 100, height: 50 } })]);
       await flushed();
       finish(true);
       expect(await call).toEqual({ zoom: expected, clamped: false, ended: true });
@@ -2407,6 +2417,43 @@ describe('AngflowAgentBridge — bulk payload caps', () => {
       expect(typeof res.clamped).toBe('boolean');
     });
 
+    it('fit_view on an empty flow returns the no-op result without hanging', async () => {
+      const { bridge, newFlow } = setup();
+      const flow = newFlow();
+      bridge.register('main', flow);
+      withPanZoom(flow);
+      const spy = vi.spyOn(flow, 'fitView');
+      const res = (await bridge.callTool('fit_view', {})) as { zoom: number; clamped: boolean; ended: boolean };
+      expect(res).toEqual({ zoom: NaN, clamped: false, ended: false });
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('fit_view on a detached flow (no panZoom) returns the no-op result without hanging', async () => {
+      const { bridge, newFlow } = setup();
+      const flow = newFlow();
+      bridge.register('main', flow);
+      flow.setNodes([makeNode('a', { measured: { width: 100, height: 50 } })]);
+      await flushed();
+      const spy = vi.spyOn(flow, 'fitView');
+      const res = (await bridge.callTool('fit_view', {})) as { zoom: number; clamped: boolean; ended: boolean };
+      expect(res).toEqual({ zoom: NaN, clamped: false, ended: false });
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('layout_nodes with fitView on a detached flow reports ended: false without hanging', async () => {
+      const { bridge: b, newFlow: nf } = setupWithLayout((nodes) =>
+        Object.fromEntries(nodes.map((n, i) => [n.id, { x: i * 100, y: 0 }])),
+      );
+      const flow = nf();
+      b.register('main', flow);
+      flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
+      const spy = vi.spyOn(flow, 'fitView');
+      const res = (await b.callTool('layout_nodes', {})) as { fit: { zoom: number; clamped: boolean; ended: boolean } };
+      expect(res.fit).toEqual({ zoom: NaN, clamped: false, ended: false });
+      expect(spy).not.toHaveBeenCalled();
+    });
+
     it('fit_view rejects a non-positive minZoom with -32602', async () => {
       const { bridge, newFlow } = setup();
       bridge.register('main', newFlow());
@@ -2419,8 +2466,9 @@ describe('AngflowAgentBridge — bulk payload caps', () => {
       const { bridge, newFlow } = setup();
       const flow = newFlow();
       bridge.register('main', flow);
-      flow.setNodes([makeNode('a')]);
+      flow.setNodes([makeNode('a', { measured: { width: 100, height: 50 } })]);
       await flushed();
+      stubPanZoom(flow, vi.fn().mockResolvedValue(true));
       const spy = vi.spyOn(flow, 'fitView');
       await bridge.callTool('fit_view', { minZoom: 0.3 });
       expect(spy).toHaveBeenCalledWith(expect.objectContaining({ minZoom: 0.3 }));

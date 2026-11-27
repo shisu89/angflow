@@ -403,7 +403,7 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
     } else if (this.fitViewQueued() && typeof requestAnimationFrame === 'function') {
       // No changes, but a queued fitView still needs a setNodes to drain it.
       requestAnimationFrame(() => {
-        if (this.fitViewQueued()) {
+        if (!this.tweenDestroyed && this.fitViewQueued()) {
           this.setNodes(this.nodes());
         }
       });
@@ -957,6 +957,22 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
    * interruption, every caller receives the last fit's result. Non-fit viewport calls
    * still interrupt it and settle it with `false`.
    */
+  /**
+   * Queue a fit until the nodes are measured (what `NgFlowService.fitView` calls).
+   * Overlapping calls share one promise and the last options win. The fit runs when
+   * `setNodes`, `updateNodeInternals`, `setPanZoom` or the queue's no-change frame drains
+   * `fitViewQueued`. On an empty flow it stays pending, as in React.
+   * Ported from packages/react/src/hooks/useReactFlow.ts:295-305.
+   */
+  queueFitView(options?: FitViewOptionsBase<NodeType>): Promise<boolean> {
+    const chain = this.fitChains.fitView;
+    const resolver = (chain.resolver ??= createFitResolver());
+    this.fitViewQueued.set(true);
+    this.fitViewOptions.set(options);
+    this.nodeQueue.push((nodes) => [...nodes]);
+    return resolver.promise;
+  }
+
   fitView(options?: FitViewOptionsBase<NodeType>): Promise<boolean> {
     const pz = this.panZoom();
     if (!pz) return Promise.resolve(false);

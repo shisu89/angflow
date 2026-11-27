@@ -123,10 +123,11 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    * Respects `minZoom`, `maxZoom`, and `padding`.
    * Resolves `true` when the fit ran to the end or there was nothing to fit, and `false` when a user
    * gesture or another viewport call interrupted it, or pan/zoom isn't initialised.
-   * Overlapping `fitView` calls share one promise, which settles with the last fit's result.
+   * Queued until the nodes are measured, as in React: on an empty flow the promise stays pending.
+   * Overlapping `fitView` calls share one promise, which settles with the last fit's result (last options win).
    */
   fitView(options?: FitViewOptionsBase<NodeType>): Promise<boolean> {
-    return this.store.fitView(options);
+    return this.store.queueFitView(options);
   }
 
   /** Set the viewport to an absolute `{ x, y, zoom }`. Optionally animate (`duration`/`ease`/`interpolate`). Resolves `true` when the animation ran to the end and `false` when a user gesture or another viewport call interrupted it. */
@@ -1278,6 +1279,8 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
 
   /**
    * Triggers a recalculation of node internals (e.g., after handle positions change).
+   * Elements are collected synchronously and measured in the next animation frame, so read
+   * `handleBounds` after a frame, not straight after the call.
    * Equivalent to React's `useUpdateNodeInternals()`.
    */
   updateNodeInternals(nodeIds: string | string[]): void {
@@ -1288,14 +1291,18 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     const updates = new Map<string, InternalNodeUpdate>();
     for (const id of ids) {
       const nodeEl = domNode.querySelector(
-        `[data-id="${NgFlowService.cssEscapeId(id)}"]`,
+        `.xy-flow__node[data-id="${NgFlowService.cssEscapeId(id)}"]`,
       ) as HTMLDivElement | null;
       if (nodeEl) {
         updates.set(id, { id, nodeElement: nodeEl, force: true });
       }
     }
 
-    if (updates.size > 0) {
+    if (updates.size === 0) return;
+    // Elements are collected now; the measurement runs next frame (React's useUpdateNodeInternals).
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => this.store.updateNodeInternals(updates));
+    } else {
       this.store.updateNodeInternals(updates);
     }
   }

@@ -185,6 +185,25 @@ describe('FlowStore batch queues', () => {
       expect(setNodes).not.toHaveBeenCalled();
     });
 
+    it('the rAF fallback does nothing after the store is destroyed', async () => {
+      const frames: FrameRequestCallback[] = [];
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+        frames.push(cb);
+        return frames.length;
+      });
+      const a = makeNode('a');
+      store.setNodes([a]);
+      store.fitViewQueued.set(true);
+      const setNodes = vi.spyOn(store, 'setNodes');
+
+      store.nodeQueue.push([a]);
+      await Promise.resolve();
+      store.ngOnDestroy();
+      frames[0](0);
+
+      expect(setNodes).not.toHaveBeenCalled();
+    });
+
     it('schedules no rAF when there are changes or no fit is queued', async () => {
       const raf = vi.fn();
       vi.stubGlobal('requestAnimationFrame', raf);

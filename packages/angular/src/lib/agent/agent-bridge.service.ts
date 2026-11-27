@@ -765,7 +765,8 @@ export class AngflowAgentBridge {
       const options = { padding, duration, minZoom, nodes };
       // Measure first: an interrupted fit, or a graph change mid-animation, still reports this call's target.
       const target = flow.measureFitView(options);
-      const ended = await flow.fitView(options);
+      // No target: nothing to fit (empty flow or no panZoom). A queued fit would wait forever.
+      const ended = target !== null ? await flow.fitView(options) : false;
       return { zoom: target?.zoom ?? NaN, clamped: target?.clamped ?? false, ended };
     });
 
@@ -1243,7 +1244,7 @@ export class AngflowAgentBridge {
       if (shouldFit && Object.keys(actuallyApplied).length > 0) {
         try {
           const target = flow.measureFitView({ minZoom });
-          const ended = await flow.fitView({ minZoom });
+          const ended = target !== null ? await flow.fitView({ minZoom }) : false;
           fit = { zoom: target?.zoom ?? NaN, clamped: target?.clamped ?? false, ended };
         } catch (err) {
           // Best-effort viewport fit: never fail the tool over a cosmetic step,

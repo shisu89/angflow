@@ -152,3 +152,30 @@ describe('ControlsComponent — delete button', () => {
     expect(store.nodes().map((n) => n.id)).toEqual(['a']);
   });
 });
+
+describe('ControlsComponent — fit button', () => {
+  it('queues the fit until the nodes are measured (service.fitView -> store.queueFitView)', async () => {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [ControlsComponent],
+      providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
+    });
+    const store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
+    const queued = vi.spyOn(store, 'queueFitView');
+    const immediate = vi.spyOn(store, 'fitView');
+    const fixture = TestBed.createComponent(ControlsComponent);
+    setSignalInput(fixture.componentInstance, 'showZoom', false);
+    setSignalInput(fixture.componentInstance, 'showInteractive', false);
+    setSignalInput(fixture.componentInstance, 'fitViewOptions', { padding: 0.2 });
+    fixture.detectChanges();
+
+    const btn = fixture.nativeElement.querySelector('button') as HTMLButtonElement;
+    btn.click();
+
+    expect(queued).toHaveBeenCalledOnce();
+    expect(queued).toHaveBeenCalledWith({ padding: 0.2 });
+    expect(store.fitViewQueued()).toBe(true);
+    expect(immediate).not.toHaveBeenCalled();
+  });
+});

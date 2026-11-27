@@ -1834,7 +1834,7 @@ describe('setNodePositions / applyLayout', () => {
         typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
           ? CSS.escape(hostileId)
           : hostileId.replace(/["\\]/g, '\\$&');
-      expect(selectors).toEqual([`[data-id="${escaped}"]`]);
+      expect(selectors).toEqual([`.xy-flow__node[data-id="${escaped}"]`]);
     });
   });
 
