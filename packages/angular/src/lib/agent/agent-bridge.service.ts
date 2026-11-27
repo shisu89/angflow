@@ -82,6 +82,10 @@ const MUTATING_TOOLS = new Set<string>([
 // through the graph-history snapshot (an undo can't restore a template).
 const TEMPLATE_TOOLS = new Set<string>(['register_node_template', 'unregister_node_template']);
 
+// Non-history tools that still plan from the store (undo/redo diff against it; the selection
+// tools read the current selection). Like the mutating tools, they settle pending writes first.
+const SETTLE_FIRST_TOOLS = new Set<string>(['undo', 'redo', 'select_nodes', 'select_edges', 'deselect_all']);
+
 /** Max flow.state emission rate while any node drag is in progress. */
 const DRAG_STATE_EMIT_INTERVAL_MS = 100;
 
@@ -182,7 +186,9 @@ export class AngflowAgentBridge {
   /**
    * A draft of the flow's graph for one tool call. Queued writes land first, so
    * the draft (and the single commit that replaces the store arrays) starts from
-   * them rather than folding over them.
+   * them rather than folding over them. In a controlled flow `dispatch` has already
+   * waited for the host's re-bind (`settleWrites`); the flush here catches writes
+   * queued since (it is a no-op otherwise).
    */
   private draftOf(flow: NgFlowService): GraphDraft {
     flow.flushQueues();
@@ -374,10 +380,18 @@ export class AngflowAgentBridge {
         }
       }
 
+      // Pending page writes land before the snapshot and the tool's draft. Uncontrolled: a
+      // synchronous queue flush. Controlled: the flush only emits, so also wait for the host's
+      // re-bind (one render); planning from the store before it would fold stale items over them.
+      if (isMutating || SETTLE_FIRST_TOOLS.has(req.method)) {
+        const settling = flow.settleWrites();
+        if (settling) await settling;
+      }
+
       // Pre-mutation snapshot for history capture. Skipped for non-mutating tools.
       // The raw store arrays, not copies: nothing mutates store items in place,
       // and keeping identities lets an undo diff only what the call changed.
-      // Queued writes land first, so the snapshot matches the tool's draft.
+      // Queued writes landed above, so the snapshot matches the tool's draft.
       let snapshot: { nodes: readonly Node[]; edges: readonly Edge[] } | null = null;
       if (this.history && isMutating) {
         flow.flushQueues();

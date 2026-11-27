@@ -440,6 +440,20 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
   }
 
   /**
+   * @internal Lands pending writes before a helper (or the agent bridge) plans from the store.
+   * Flushes the queues. Uncontrolled (`[defaultNodes]` and `[defaultEdges]`): the store already
+   * holds the result, so this returns `null` and the caller stays synchronous. Controlled (either
+   * side): the flush only emits, and the host's re-bind reaches the store at its next render, so
+   * this returns {@link whenSettled} for the caller to await. That also covers a write flushed
+   * earlier in the tick that the host applied but hasn't re-bound yet.
+   */
+  settleWrites(): Promise<void> | null {
+    this.store.flushQueues();
+    if (this.store.hasDefaultNodes() && this.store.hasDefaultEdges()) return null;
+    return this.whenSettled();
+  }
+
+  /**
    * @internal The live store arrays (not copies), for the agent bridge's drafts and snapshots.
    * Callers must not mutate them.
    */
@@ -485,9 +499,14 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    * emits one changeset with a `replace` for the group and for each child. It
    * never reads the store back.
    *
+   * Writes issued before it land first: the queues are flushed before the plan, and in a
+   * controlled flow it waits for the host's re-bind (one render) before planning.
+   *
    * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
    */
   async sizeGroupToChildren(groupId: string, opts?: GroupBoundsOptions): Promise<void> {
+    const settling = this.settleWrites();
+    if (settling) await settling;
     const group = this.getInternalNode(groupId);
     if (!group) return;
     const children = this.store.nodes()
@@ -536,13 +555,19 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    * `replace` per member and an `add` for the group, which is appended after its
    * members. It never reads the store back.
    *
+   * Writes issued before it land first (a node added in the same tick can be grouped): the
+   * queues are flushed before the plan, and in a controlled flow it waits for the host's
+   * re-bind (one render) before planning.
+   *
    * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
-   * `getNode(groupId)` right after still returns `undefined`, as with `addNodes`.
+   * `getNode(groupId)` right after the call (without awaiting) still returns `undefined`, as with `addNodes`.
    */
   async groupNodes(
     nodeIds: string[],
     opts?: { groupId?: string; label?: string; collapsed?: boolean; padding?: number; headerHeight?: number },
   ): Promise<string> {
+    const settling = this.settleWrites();
+    if (settling) await settling;
     const plan = this.planGroupNodes(nodeIds, opts);
     this.setNodes(plan.update);
     return plan.groupId;
@@ -552,7 +577,8 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    * @internal The {@link groupNodes} computation, shared with the agent bridge so the math has
    * one source. Reads the current lookup (absolute positions and measured sizes) and returns
    * the group id plus a pure nodes updater: it reparents and repositions the members and appends
-   * the group. Throws if `opts.groupId` already exists.
+   * the group. Throws if `opts.groupId` already exists. Callers land pending writes first
+   * ({@link settleWrites}); the planner itself only reads.
    */
   planGroupNodes(
     nodeIds: string[],
@@ -615,8 +641,12 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    * that changeset, as {@link dissolveGroup} does: a top-level node cannot use a
    * parent extent (error 005 on every drag frame otherwise).
    * A missing node or a missing (non-null) group is a silent no-op.
+   * Writes issued before it land first (as for {@link groupNodes}), so a group added in the
+   * same tick is found.
    */
   async setNodeGroup(nodeId: string, groupId: string | null): Promise<void> {
+    const settling = this.settleWrites();
+    if (settling) await settling;
     const patch = this.planNodeGroup(nodeId, groupId);
     if (patch) this.updateNode(nodeId, patch);
   }
@@ -626,6 +656,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    * (`parentId`, `position`, and `extent: undefined` when detaching an `extent: 'parent'` node)
    * that reparents `nodeId` while keeping it where it is drawn, from the current lookup.
    * `null` for a missing node, a missing (non-null) group, or `groupId === nodeId`.
+   * Callers land pending writes first ({@link settleWrites}); the planner itself only reads.
    */
   planNodeGroup(nodeId: string, groupId: string | null): Partial<NodeType> | null {
     const node = this.getNode(nodeId);
@@ -663,15 +694,23 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    * in the group. Then one node changeset carries a `replace` per child and the
    * group's `remove` (after the edge removals, as in {@link deleteElements}),
    * and `onEdgesDelete` / `onNodesDelete` / `onDelete` fire as for
-   * `deleteElements`. The reparent is computed from the store at that moment,
-   * after any pending queued write has been flushed, so writes issued before it
-   * (in the same tick, or while `onBeforeDelete` was pending) are not reverted.
+   * `deleteElements`.
+   *
+   * Writes issued before the call, in the same tick or while `onBeforeDelete` is
+   * pending, are not reverted. Pending writes land before the deletion set is
+   * computed and again before the reparent is planned: the queues are flushed,
+   * and in a controlled flow it also waits for the host's re-bind (one render)
+   * each time, because the host applies a flushed changeset to its own array and
+   * `[nodes]` reaches the store only at the next render. Planning from the store
+   * before that would emit `replace` changes built from stale nodes.
    *
    * If the group survives (a veto, a narrowing hook that keeps it, or a
    * `deletable: false` group) nothing is emitted and `[]` is returned. A
    * throwing or rejecting `onBeforeDelete` propagates, with nothing emitted.
    */
   async dissolveGroup(groupId: string): Promise<string[]> {
+    const settling = this.settleWrites();
+    if (settling) await settling;
     const group = this.getNode(groupId);
     if (!group) return [];
 
@@ -685,8 +724,10 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     );
     if (!matchedNodes.some((n) => n.id === groupId)) return [];
 
-    // Pending writes land first, so the reparent below starts from them.
-    this.store.flushQueues();
+    // Writes issued while the hook ran (or after the call, in its tick) land first, so the
+    // reparent below starts from them.
+    const resettling = this.settleWrites();
+    if (resettling) await resettling;
     const deleted = new Set(matchedNodes.map((n) => n.id));
     const children = [...this.planDissolve(groupId, this.getNode(groupId) ?? group).values()].filter(
       (c) => !deleted.has(c.id),

@@ -3156,6 +3156,51 @@ describe('bridge on a controlled host that applies the changes', () => {
   });
 });
 
+describe('bridge on a controlled host: page writes issued before a call land first', () => {
+  beforeEach(stubDomGlobals);
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('an unflushed page write to the same node survives a draft tool call', async () => {
+    const { fixture, bridge, errors } = await mountBridgeHost(ControlledBridgeHost);
+    const host = fixture.componentInstance;
+    host.flow!.updateNodeData('a', { page: true });
+    const patched = await bridge.callTool('update_node_data', { id: 'a', dataPatch: { agent: true } });
+    expect(patched).not.toHaveProperty('applied');
+    expect(host.nodes().find((n) => n.id === 'a')!.data).toEqual({ label: 'A', page: true, agent: true });
+    expect(notApplied(errors)).toEqual([]);
+  });
+
+  it('a page write the host applied but has not re-bound yet survives a draft tool call', async () => {
+    const { fixture, bridge } = await mountBridgeHost(ControlledBridgeHost);
+    const host = fixture.componentInstance;
+    host.flow!.updateNodeData('a', { page: true });
+    await flushed(); // flushed and applied by the host; [nodes] re-binds at the next render
+    await bridge.callTool('update_node', { id: 'a', patch: { position: { x: 5, y: 5 } } });
+    expect(host.nodes().find((n) => n.id === 'a')).toMatchObject({ position: { x: 5, y: 5 }, data: { label: 'A', page: true } });
+  });
+
+  it('the history snapshot includes the page write, so undo keeps it', async () => {
+    const { fixture, bridge } = await mountBridgeHost(ControlledBridgeHost);
+    const host = fixture.componentInstance;
+    host.flow!.updateNodeData('a', { page: true });
+    await bridge.callTool('add_node', { node: { id: 'c', position: { x: 0, y: 200 }, data: {} } });
+    expect(host.nodes().map((n) => n.id)).toEqual(['a', 'b', 'c']);
+    await bridge.callTool('undo');
+    expect(host.nodes().map((n) => n.id)).toEqual(['a', 'b']);
+    expect(host.nodes().find((n) => n.id === 'a')!.data).toEqual({ label: 'A', page: true });
+  });
+
+  it('dissolve_group keeps a page write to a child issued just before', async () => {
+    const { fixture, bridge } = await mountBridgeHost(ControlledBridgeHost);
+    const host = fixture.componentInstance;
+    await bridge.callTool('group_nodes', { nodeIds: ['a'], groupId: 'g' });
+    host.flow!.updateNodeData('a', { page: true });
+    const res = await bridge.callTool('dissolve_group', { groupId: 'g' });
+    expect(res).toEqual({ dissolvedGroupId: 'g', memberIds: ['a'] });
+    expect(host.nodes().find((n) => n.id === 'a')).toMatchObject({ parentId: undefined, data: { label: 'A', page: true } });
+  });
+});
+
 describe('bridge on a controlled host that never applies the changes', () => {
   beforeEach(stubDomGlobals);
   afterEach(() => vi.unstubAllGlobals());

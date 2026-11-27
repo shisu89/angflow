@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, vi, onTestFinished } from 'vitest';
 import { TestBed } from '@angular/core/testing';
-import { provideZonelessChangeDetection, DOCUMENT, effect } from '@angular/core';
+import { Component, provideZonelessChangeDetection, DOCUMENT, effect, signal } from '@angular/core';
+import { By } from '@angular/platform-browser';
+import { NgFlowComponent } from '../container/ng-flow/ng-flow.component';
 import { FlowStore } from './flow-store.service';
 import { NgFlowService } from './ng-flow.service';
 import { layoutNodes } from '../layout/layout-nodes';
@@ -14,6 +16,63 @@ function makeNode(id: string, overrides: Partial<Node> = {}): Node {
 
 function makeEdge(id: string, source: string, target: string, overrides: Partial<Edge> = {}): Edge {
   return { id, source, target, ...overrides };
+}
+
+/**
+ * A real controlled `<ng-flow>` host: it applies each changeset to its own signals (in the handler,
+ * or on a microtask with `applyAsync`), and the store sees the result only when `[nodes]` /
+ * `[edges]` re-bind at the next render, as in an app.
+ */
+@Component({
+  selector: 'test-controlled-helpers-host',
+  standalone: true,
+  imports: [NgFlowComponent],
+  template: `<ng-flow [nodes]="nodes()" [edges]="edges()" (nodesChange)="onNodesChange($event)" (edgesChange)="onEdgesChange($event)" />`,
+})
+class ControlledHelpersHost {
+  readonly nodes = signal<Node[]>([]);
+  readonly edges = signal<Edge[]>([]);
+  applyAsync = false;
+  readonly nodeChangesets: NodeChange<Node>[][] = [];
+
+  onNodesChange(changes: NodeChangeset<Node>): void {
+    this.nodeChangesets.push(changes.toArray());
+    this.run(() => this.nodes.set(changes.applyTo(this.nodes())));
+  }
+  onEdgesChange(changes: EdgeChangeset<Edge>): void {
+    this.run(() => this.edges.set(changes.applyTo(this.edges())));
+  }
+  private run(fn: () => void): void {
+    if (this.applyAsync) queueMicrotask(fn);
+    else fn();
+  }
+}
+
+class NoopResizeObserver {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+
+async function mountControlledHost(nodes: Node[], edges: Edge[] = [], opts: { applyAsync?: boolean } = {}) {
+  vi.stubGlobal('ResizeObserver', NoopResizeObserver);
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addEventListener: () => {}, removeEventListener: () => {} }));
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  TestBed.resetTestingModule();
+  TestBed.configureTestingModule({ imports: [ControlledHelpersHost], providers: [provideZonelessChangeDetection()] });
+  const fixture = TestBed.createComponent(ControlledHelpersHost);
+  const host = fixture.componentInstance;
+  host.nodes.set(nodes);
+  host.edges.set(edges);
+  host.applyAsync = opts.applyAsync ?? false;
+  fixture.autoDetectChanges();
+  await fixture.whenStable();
+  const flowDe = fixture.debugElement.query(By.directive(NgFlowComponent));
+  const service = flowDe.injector.get(NgFlowService);
+  const store = flowDe.injector.get(FlowStore);
+  return { fixture, host, service, store };
 }
 
 describe('NgFlowService', () => {
@@ -2131,6 +2190,20 @@ describe('sizeGroupToChildren', () => {
     service = TestBed.inject(NgFlowService);
   });
 
+
+  it('keeps a move queued in the same tick (the pending write lands before the plan)', async () => {
+    service.setNodes([
+      { id: 'g', type: 'group', position: { x: 0, y: 0 }, width: 100, height: 100, data: {} },
+      { id: 'a', parentId: 'g', position: { x: 10, y: 10 }, width: 50, height: 50, data: {} },
+    ] as Node[]);
+    await flushed();
+    service.updateNode('a', { position: { x: 300, y: 300 } });
+    await service.sizeGroupToChildren('g');
+    await flushed();
+    expect(service.getAbsolutePosition('a')).toEqual({ x: 300, y: 300 });
+    expect(service.getNode('g')).toMatchObject({ position: { x: 300, y: 300 }, width: 50, height: 50 });
+  });
+
   it('sizes + positions the group to wrap its children, keeping children visually fixed', async () => {
     store.setNodes([
       { id: 'g', data: {}, position: { x: 100, y: 100 } },
@@ -2317,6 +2390,17 @@ describe('groupNodes', () => {
     service = TestBed.inject(NgFlowService);
   });
 
+
+  it('groups a node added in the same tick (the pending add lands before the plan)', async () => {
+    service.addNodes(makeNode('n', { position: { x: 100, y: 100 }, width: 50, height: 50 }));
+    const gid = await service.groupNodes(['n'], { groupId: 'g' });
+    await flushed();
+    expect(gid).toBe('g');
+    expect(service.getNode('n')?.parentId).toBe('g');
+    expect(service.getAbsolutePosition('n')).toEqual({ x: 100, y: 100 });
+    expect(service.getNode('g')).toMatchObject({ width: 90, height: 110 });
+  });
+
   it('creates a group node, reparents members, and pins them visually', async () => {
     service.setNodes([
       makeNode('a', { position: { x: 100, y: 100 }, width: 50, height: 50 }),
@@ -2462,6 +2546,17 @@ describe('setNodeGroup', () => {
     });
     seedUncontrolled(TestBed.inject(FlowStore));
     service = TestBed.inject(NgFlowService);
+  });
+
+
+  it('reparents into a group added in the same tick (the pending add lands before the plan)', async () => {
+    service.setNodes([makeNode('a', { position: { x: 200, y: 200 }, width: 50, height: 50 })]);
+    await flushed();
+    service.addNodes(makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }));
+    await service.setNodeGroup('a', 'g');
+    await flushed();
+    expect(service.getNode('a')).toMatchObject({ parentId: 'g', position: { x: 150, y: 150 } });
+    expect(service.getAbsolutePosition('a')).toEqual({ x: 200, y: 200 });
   });
 
   it('reparents a node into a group, preserving its absolute position', async () => {
@@ -2919,28 +3014,7 @@ describe('dissolveGroup', () => {
       edges: [makeEdge('ab', 'a', 'b'), makeEdge('gx', 'g', 'x'), makeEdge('xg', 'x', 'g')],
     });
 
-    /** A controlled host: holds the arrays, applies each changeset (now, or on a microtask) and re-binds them. */
-    function controlledHost(apply: 'sync' | 'microtask') {
-      const host = seed();
-      store.hasDefaultNodes.set(false);
-      store.hasDefaultEdges.set(false);
-      store.setNodes(host.nodes);
-      store.setEdges(host.edges);
-      const run = (fn: () => void) => (apply === 'sync' ? fn() : queueMicrotask(fn));
-      store.onNodesChange = (c) =>
-        run(() => {
-          host.nodes = c.applyTo(host.nodes);
-          store.setNodes(host.nodes);
-        });
-      store.onEdgesChange = (c) =>
-        run(() => {
-          host.edges = c.applyTo(host.edges);
-          store.setEdges(host.edges);
-        });
-      return host;
-    }
-
-    async function dissolveAndCheck(read: () => { nodes: Node[]; edges: Edge[] }): Promise<void> {
+    async function dissolveAndCheck(read: () => { nodes: Node[]; edges: Edge[] }, rendered: () => Promise<void> = flushed): Promise<void> {
       const drawn = {
         a: { ...service.getInternalNode('a')!.internals.positionAbsolute },
         b: { ...service.getInternalNode('b')!.internals.positionAbsolute },
@@ -2948,6 +3022,7 @@ describe('dissolveGroup', () => {
       expect((await service.dissolveGroup('g')).sort()).toEqual(['a', 'b']);
       await flushed();
       await flushed();
+      await rendered();
       const { nodes, edges } = read();
       expect(nodes.map((n) => n.id).sort()).toEqual(['a', 'b', 'x']);
       expect(nodes.find((n) => n.id === 'a')).toMatchObject({ parentId: undefined });
@@ -2965,32 +3040,37 @@ describe('dissolveGroup', () => {
       await dissolveAndCheck(() => ({ nodes: store.nodes(), edges: store.edges() }));
     });
 
+    /** A real controlled `<ng-flow>` host (see ControlledHelpersHost): the store re-binds at the next render. */
+    async function controlledHost(applyAsync: boolean) {
+      const { nodes, edges } = seed();
+      const mounted = await mountControlledHost(nodes, edges, { applyAsync });
+      service = mounted.service;
+      store = mounted.store;
+      const rendered = () => mounted.fixture.whenStable();
+      return { ...mounted, rendered, read: () => ({ nodes: mounted.host.nodes(), edges: mounted.host.edges() }) };
+    }
+
     it('(b) in a controlled host that applies inside its handler', async () => {
-      const host = controlledHost('sync');
-      await dissolveAndCheck(() => host);
-      expect(store.nodes()).toBe(host.nodes);
+      const { host, read, rendered } = await controlledHost(false);
+      await dissolveAndCheck(read, rendered);
+      expect(store.nodes()).toBe(host.nodes());
     });
 
     it('(c) in a controlled host that applies asynchronously', async () => {
-      const host = controlledHost('microtask');
-      await dissolveAndCheck(() => host);
-      expect(store.nodes()).toBe(host.nodes);
+      const { host, read, rendered } = await controlledHost(true);
+      await dissolveAndCheck(read, rendered);
+      expect(store.nodes()).toBe(host.nodes());
     });
 
     it('a veto in a controlled host emits nothing and the host arrays stay identical', async () => {
-      const host = controlledHost('sync');
-      const before = host.nodes;
-      const sets: unknown[] = [];
-      const apply = store.onNodesChange!;
-      store.onNodesChange = (c) => {
-        sets.push(c);
-        apply(c);
-      };
+      const { host, rendered } = await controlledHost(false);
+      const before = host.nodes();
       store.onBeforeDelete = async () => false;
       expect(await service.dissolveGroup('g')).toEqual([]);
       await flushed();
-      expect(sets).toHaveLength(0);
-      expect(host.nodes).toBe(before);
+      await rendered();
+      expect(host.nodeChangesets).toHaveLength(0);
+      expect(host.nodes()).toBe(before);
     });
   });
 });
@@ -3016,5 +3096,70 @@ describe('getNodesBounds', () => {
     const bounds = service.getNodesBounds([service.getNode('c')!]);
     expect(bounds.x).toBe(110);
     expect(bounds.y).toBe(110);
+  });
+});
+
+describe('group helpers in a real controlled host: writes issued just before land first', () => {
+  const groupWithChild = (): Node[] => [
+    makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
+    makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
+  ];
+  const hostNode = (host: ControlledHelpersHost, id: string) => host.nodes().find((n) => n.id === id);
+
+  it('dissolveGroup keeps data written in the same tick', async () => {
+    const { host, service, fixture } = await mountControlledHost(groupWithChild());
+    service.updateNodeData('a', { before: true });
+    expect(await service.dissolveGroup('g')).toEqual(['a']);
+    await fixture.whenStable();
+    expect(hostNode(host, 'g')).toBeUndefined();
+    expect(hostNode(host, 'a')).toMatchObject({ parentId: undefined, position: { x: 150, y: 150 }, data: { before: true } });
+  });
+
+  it('dissolveGroup keeps a write flushed but not yet re-bound (emitted, host applied, no render yet)', async () => {
+    const { host, service, fixture } = await mountControlledHost(groupWithChild());
+    service.updateNodeData('a', { before: true });
+    await flushed(); // the queue flushed and the host applied; [nodes] re-binds only at the next render
+    expect(await service.dissolveGroup('g')).toEqual(['a']);
+    await fixture.whenStable();
+    expect(hostNode(host, 'a')).toMatchObject({ parentId: undefined, data: { before: true } });
+  });
+
+  it('dissolveGroup keeps a write issued while an async onBeforeDelete is pending', async () => {
+    const { host, service, store, fixture } = await mountControlledHost(groupWithChild());
+    store.onBeforeDelete = async () => {
+      service.updateNodeData('a', { during: true });
+      await flushed();
+      return true;
+    };
+    expect(await service.dissolveGroup('g')).toEqual(['a']);
+    await fixture.whenStable();
+    expect(hostNode(host, 'a')).toMatchObject({ parentId: undefined, data: { during: true } });
+  });
+
+  it('groupNodes groups a node added in the same tick', async () => {
+    const { host, service, fixture } = await mountControlledHost([]);
+    service.addNodes(makeNode('n', { position: { x: 100, y: 100 }, width: 50, height: 50 }));
+    expect(await service.groupNodes(['n'], { groupId: 'grp' })).toBe('grp');
+    await fixture.whenStable();
+    expect(host.nodes().map((n) => n.id)).toEqual(['n', 'grp']);
+    expect(hostNode(host, 'n')).toMatchObject({ parentId: 'grp' });
+    expect(service.getAbsolutePosition('n')).toEqual({ x: 100, y: 100 });
+  });
+
+  it('sizeGroupToChildren keeps a move issued in the same tick', async () => {
+    const { host, service, fixture } = await mountControlledHost(groupWithChild());
+    service.updateNode('a', { position: { x: 300, y: 300 } });
+    await service.sizeGroupToChildren('g', { padding: 0, headerHeight: 0 });
+    await fixture.whenStable();
+    expect(service.getAbsolutePosition('a')).toEqual({ x: 350, y: 350 });
+    expect(hostNode(host, 'g')).toMatchObject({ position: { x: 350, y: 350 }, width: 50, height: 50 });
+  });
+
+  it('setNodeGroup reparents into a group added in the same tick', async () => {
+    const { host, service, fixture } = await mountControlledHost([makeNode('a', { position: { x: 200, y: 200 }, width: 50, height: 50 })]);
+    service.addNodes(makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }));
+    await service.setNodeGroup('a', 'g');
+    await fixture.whenStable();
+    expect(hostNode(host, 'a')).toMatchObject({ parentId: 'g', position: { x: 150, y: 150 } });
   });
 });
