@@ -100,6 +100,8 @@ export class App {
 }
 ```
 
+> **Controlled flows must apply changes.** With `[nodes]` / `[edges]` bound, angflow only emits `(nodesChange)` / `(edgesChange)` and does not apply anything (React Flow 13 semantics). A host without `nodes = changes.applyTo(nodes)` is frozen, and dev mode reports `'ng-controlled-frozen'` once through `(error)` and the console. For an uncontrolled flow bind `[defaultNodes]="nodes"` / `[defaultEdges]="edges"` instead, and use `[defaultNodes]="[]"` when you drive the flow only through `NgFlowService`. Service writes are queued until a microtask, so await one before reading back. See [Controlled vs uncontrolled](./packages/angular/README.md#controlled-vs-uncontrolled).
+
 ## Example App
 
 A demo app lives in this repo at [`examples/angular/`](./examples/angular). It's the best place to see Angular Flow in action and browse real, working source code for every feature.

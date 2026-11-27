@@ -279,24 +279,140 @@ Options: `direction` (`'TB' | 'LR' | 'BT' | 'RL'`, default `'TB'`), `nodeSep`
 edge has a non-empty `label`. Any function with the same shape plugs into
 `applyLayout` (elk, custom grids, …).
 
-### Controlled mode and `measured`
+### Controlled vs uncontrolled
 
-In controlled mode (`[nodes]` bound, re-emitted from `(nodesChange)`), re-emitting
-nodes that don't carry `measured` resets the stored dimensions. `applyLayout` reads
-live DOM sizes so layout stays correct regardless — but floating edges and `fitView`
-read the stored `measured` directly. If your app hand-handles only some changes (e.g.
-keeps `position` authority in a journal), forward dimension changes with
-`applyDimensionChanges` so `measured` stays current:
+angflow follows React Flow 13. Whether a flow applies changes itself depends on which input you bind:
 
-```ts
-import { applyDimensionChanges, type NodeChangeset } from '@angflow/angular';
+| You bind | Mode | Who applies changes | Instance writes (`NgFlowService`) |
+|---|---|---|---|
+| `[nodes]` / `[edges]` | Controlled | The host, in `(nodesChange)` / `(edgesChange)` with `changes.applyTo(...)` | Emit only; the host must apply them |
+| `[defaultNodes]` / `[defaultEdges]` | Uncontrolled | The store, before the output fires | Applied by the store |
+| Neither | Nothing stored | Nobody | Emit only; nothing is stored |
+| `[defaultNodes]="[]"` | Uncontrolled, empty | The store | Applied; use this to drive a flow only through `NgFlowService` |
 
-onNodesChange(changes: NodeChangeset) {
-  // keep measured flowing back: floating edges, fitView, layout stay correct
-  this.nodes.update((ns) => applyDimensionChanges(ns, changes));
-  // ...your own position/data handling on top...
+Nodes and edges are decided independently. With both `[defaultNodes]` and `[nodes]` bound, changes apply internally and a new `[nodes]` identity still overwrites the store.
+
+**A controlled flow whose host does not apply changes is frozen**: nodes don't move, selections don't show, deletes do nothing. In dev mode angflow reports this once, after the first position or select changeset, through `(error)` with code `'ng-controlled-frozen'` and a `console.warn`. Fix it with `nodes = changes.applyTo(nodes)` in `(nodesChange)`, or bind `[defaultNodes]`.
+
+Controlled (the host owns the arrays):
+
+```typescript
+import { Component } from '@angular/core';
+import { NgFlowComponent, type Node, type Edge, type NodeChangeset, type EdgeChangeset } from '@angflow/angular';
+
+@Component({
+  selector: 'app-controlled',
+  standalone: true,
+  imports: [NgFlowComponent],
+  template: `
+    <div style="width: 100vw; height: 100vh;">
+      <ng-flow
+        [nodes]="nodes"
+        [edges]="edges"
+        (nodesChange)="onNodesChange($event)"
+        (edgesChange)="onEdgesChange($event)"
+      />
+    </div>
+  `,
+})
+export class ControlledFlow {
+  nodes: Node[] = [{ id: '1', position: { x: 0, y: 0 }, data: { label: 'A' } }];
+  edges: Edge[] = [];
+
+  onNodesChange(changes: NodeChangeset) {
+    this.nodes = changes.applyTo(this.nodes);
+  }
+
+  onEdgesChange(changes: EdgeChangeset) {
+    this.edges = changes.applyTo(this.edges);
+  }
 }
 ```
+
+Uncontrolled (the store owns the arrays; read them back through `NgFlowService`, which a child of `<ng-flow-provider>` shares with the flow):
+
+```typescript
+import { Component, inject } from '@angular/core';
+import {
+  NgFlowComponent,
+  NgFlowProviderComponent,
+  NgFlowService,
+  type Node,
+  type Edge,
+} from '@angflow/angular';
+
+@Component({
+  selector: 'app-save-button',
+  standalone: true,
+  template: `<button (click)="save()">Save</button>`,
+})
+export class SaveButton {
+  private flow = inject(NgFlowService);
+
+  save() {
+    console.log(this.flow.toObject()); // { nodes, edges, viewport }
+  }
+}
+
+@Component({
+  selector: 'app-uncontrolled',
+  standalone: true,
+  imports: [NgFlowProviderComponent, NgFlowComponent, SaveButton],
+  template: `
+    <ng-flow-provider>
+      <div style="width: 100vw; height: 90vh;">
+        <ng-flow [defaultNodes]="initialNodes" [defaultEdges]="initialEdges" />
+      </div>
+      <app-save-button />
+    </ng-flow-provider>
+  `,
+})
+export class UncontrolledFlow {
+  initialNodes: Node[] = [{ id: '1', position: { x: 0, y: 0 }, data: { label: 'A' } }];
+  initialEdges: Edge[] = [];
+}
+```
+
+(`[defaultNodes]` / `[defaultEdges]` are read once, at the first input-effect run; later changes to them are ignored. In an uncontrolled flow `(connect)` needs no handler: the store adds the edge before it emits `(connect)`, and then the handle's `(onConnect)`.)
+
+#### Writes through `NgFlowService` are queued
+
+`setNodes`, `setEdges` (an array or an updater), `addNodes`, `addEdges`, `updateNode`, `updateNodeData`, `updateEdge`, `updateEdgeData`, `changeParent` and `fitView` go through React's batch queue. The queue flushes on a microtask and is diffed into `add` / `replace` / `remove` changes: one changeset per flush, and `updateNode*` / `updateEdge*` emit `replace`. `deleteElements` and the viewport methods are direct.
+
+Reading straight after a write returns stale data until the microtask runs:
+
+```typescript
+flow.addNodes({ id: '4', position: { x: 0, y: 0 }, data: { label: 'New' } });
+flow.getNode('4');              // undefined: not flushed yet
+await Promise.resolve();
+flow.getNode('4');              // the node (uncontrolled, or a host that applied the changes)
+```
+
+Prefer the updater form, so several writes in one tick compose: `flow.setNodes((nodes) => nodes.map((n) => (n.id === id ? { ...n, selected: true } : n)))`. `getNodes()` / `getEdges()` / `toObject()` return shallow copies (`getNode(id)` / `getEdge(id)` return the live item). To drive a flow only through the service, with no host arrays, bind `[defaultNodes]="[]"` and `[defaultEdges]="[]"`; with neither input bound, writes only emit and nothing is stored.
+
+`fitView()` waits until the nodes are measured (on an empty flow it keeps waiting), and `updateNodeInternals` measures in the next animation frame.
+
+#### Change middleware
+
+Register a middleware from an injection context (or pass `{ injector }`); it unregisters when the context is destroyed:
+
+```typescript
+import { Component } from '@angular/core';
+import { injectOnNodesChangeMiddleware, injectOnEdgesChangeMiddleware } from '@angflow/angular';
+
+// Must be created inside <ng-flow> or <ng-flow-provider> (it injects the flow's store).
+@Component({ selector: 'app-middleware', standalone: true, template: '' })
+export class MiddlewareHost {
+  constructor() {
+    // Node middleware runs on drag positions and on the node-queue flush.
+    injectOnNodesChangeMiddleware((changes) => changes.filter((c) => c.type !== 'position' || c.id !== 'locked'));
+    // Edge middleware runs on the controlled edge-queue flush.
+    injectOnEdgesChangeMiddleware((changes) => changes);
+  }
+}
+```
+
+Selection, measurement, `deleteElements` removals, the position tween and `setNodePositions` do not run middleware: use `[onBeforeDelete]` to veto deletes, or filter in your `(nodesChange)` handler.
 
 ## Changes
 
@@ -320,7 +436,7 @@ onNodesChange(changes: NodeChangeset<MyNode>) {
 }
 ```
 
-angflow applies changes before emitting, as React Flow does, so clearing or removing changes inside a handler does not cancel anything (that is Svelte Flow-only behaviour).
+In an uncontrolled flow (`[defaultNodes]` / `[defaultEdges]`) changes are applied before emitting; in a controlled flow (`[nodes]` / `[edges]`) nothing is applied and your handler must do it (see [Controlled vs uncontrolled](#controlled-vs-uncontrolled)). Either way, as in React Flow, clearing or removing changes inside a handler does not cancel anything (that is Svelte Flow-only behaviour).
 
 ## Animations
 

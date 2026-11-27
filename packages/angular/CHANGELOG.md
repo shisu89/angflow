@@ -176,9 +176,9 @@ nodes = changes.applyTo(nodes);                            // same thing
 
 - `@angflow/angular` no longer exports `applyNodeChanges` / `applyEdgeChanges`. Use `changes.applyTo(nodes)`, or `applyNodeChanges(nodes, changeset)` / `applyEdgeChanges(edges, changeset)` from `@angflow/system`. There is no array overload.
 - `OnNodesChange` / `OnEdgesChange` are `(changes: NodeChangeset<NodeType>) => void` (edges likewise), matching React. The store's `onNodesChange` / `onEdgesChange` take the changesets too.
-- `@angflow/angular` re-exports only the change type names, `NodeChangeset` / `EdgeChangeset` and `applyDimensionChanges`, matching React's export list. The creators (`selectionChange`, `removeChange`, `addChange`, `updateChange`, `dataChange`, ...) and `getSelectionChanges` / `getDeselectionChanges` are importable from `@angflow/system`.
+- `@angflow/angular` re-exports only the change type names, `NodeChangeset` / `EdgeChangeset`, matching React's export list. The creators (`selectionChange`, `removeChange`, `addChange`, `updateChange`, `dataChange`, ...) and `getSelectionChanges` / `getDeselectionChanges` are importable from `@angflow/system`.
 - The internal `createSelectionChange`, `getSelectionChanges`, `elementToRemoveChange` and `getElementsDiffChanges` helpers are gone and replaced by those system creators. (`getElementsDiffChanges` was never public and nothing called it, so it is deleted rather than rewritten.)
-- `applyDimensionChanges(nodes, changeset)`: arguments swapped to match `applyNodeChanges`, and it takes a `NodeChangeset`. Semantics are unchanged: the last change per node wins, only `measured` is written, and the input reference is returned when nothing applies.
+- `applyDimensionChanges` was removed in E2a-1 (see "React parity (E2a-1)", item 3); apply the whole changeset with `changes.applyTo(nodes)`.
 
 | Before | After |
 |---|---|
@@ -202,7 +202,7 @@ Apply-semantics differences (upstream's apply):
 
 `updateNode` / `updateEdge` now emit an `'update'` change carrying only the partial (an updater function is resolved first), and `updateNodeData` / `updateEdgeData` emit a merging `'data'` change. They no longer emit a full `'replace'`. Journaling or undo consumers that matched `'replace'` from these APIs must handle `'update'` / `'data'`. A key set to `undefined` in `updateNode` still clears it (`Object.assign` copies own undefined properties), so `setNodeGroup(id, null)` still detaches. `setNodeCollapsed` and `dissolveGroup` still emit `'replace'`. Note that `updateNode(id, { position })` emits one `'update'` change, not a `'position'` change, so `getByType('position')` does not see moves made through `updateNode`.
 
-**Clearing the changeset in a handler does nothing.** angflow applies the changes before emitting, as React does, so `changes.clear()` or `changes.remove(...)` inside a handler cannot cancel a change (that is Svelte Flow-only behaviour). Both store paths emit a changeset built from exactly the changes that were applied; the change middleware still sees arrays.
+**Clearing the changeset in a handler does nothing.** in an uncontrolled flow (`[defaultNodes]` / `[defaultEdges]`) angflow applies the changes before emitting, as React does, and in a controlled flow it applies nothing (see "React parity (E2a-1)"). Either way `changes.clear()` or `changes.remove(...)` inside a handler cannot cancel a change (that is Svelte Flow-only behaviour). The change middleware sees arrays.
 
 **Behaviour change (agent tools and `groupNodes`):** because an `add` for an existing id is ignored, `add_node`, `add_nodes`, `add_edge`, `add_edges` and the matching `apply_changes` ops now fail with `InvalidParamsError` (`-32602`; the `apply_changes` batch rolls back with `-32603`) when the id already exists, including an id added earlier in the same batch, and reject duplicate ids within one bulk call. Before, they silently dropped the add and returned the old element. `NgFlowService.groupNodes` now throws when the group id already exists, as the agent `group_nodes` tool does, instead of re-parenting members into the existing node. The agent op-log also deep-clones recorded params, so a later move can no longer rewrite a logged `add_nodes` op.
 
@@ -226,16 +226,145 @@ With the default `Record<string, unknown>` data the casts are needed; a typed no
 - **New:** `updateNode`, `updateNodeData`, `updateEdge` and `updateEdgeData` take `options?: { replace: boolean }` (default `false`). `updateNode` / `updateEdge` with `replace` and a full node / edge emit one `'replace'` change; `updateNodeData` / `updateEdgeData` with `replace` swap `data` wholesale instead of merging.
 - **New:** `changeParent(nodeId, parentId | null)` on `NgFlowService` and `NgFlowInstance`. It reparents a node and keeps it visually in place (position is corrected for the node's origin). `parentId === nodeId` is a no-op; a missing node or parent warns and changes nothing.
 - **New:** `selectNode(id)`, `selectEdge(id)` and `selectInternalNodes(ids)` signals (React's `useNode`, `useEdge`, `useInternalNodes`). `selectInternalNodes` keeps the given order, collapses duplicate ids and skips missing ones.
-- **Behaviour:** `updateNode` emits split `'position'` / `'data'` / `'update'` changes in one changeset, so `changes.getByType('position')` in `(nodesChange)` now sees moves made through `updateNode`. A call that produces no change emits nothing.
-- **Behaviour:** `updateNode(id, { data })` sends a `'data'` change only when `data` is a new object. Changing `node.data` in place and then calling `updateNode(id, { data: node.data })` now sends no data change, because it is the same reference. Pass a new object instead, e.g. `updateNode(id, { data: { ...node.data, label: 'x' } })`.
-- **Behaviour:** a position-only `updateNode` emits a `'position'` change. It is applied immutably, as in React and Svelte: the node object is replaced and the host's `[nodes]` object is never mutated.
+- **Behaviour (superseded in E2a-1: `updateNode` now emits one `'replace'` change, queued, see "React parity (E2a-1)", item 2):** `updateNode` emitted split `'position'` / `'data'` / `'update'` changes in one changeset.
+- **Behaviour (superseded in E2a-1):** `updateNode` always emits a `'replace'` with the merged node, even for the same `data` reference. Pass a new object when you change `data`, e.g. `updateNode(id, { data: { ...node.data, label: 'x' } })`.
+- **Behaviour:** `updateNode` is applied immutably, as in React and Svelte: the node object is replaced and the host's `[nodes]` object is never mutated.
 - **Behaviour:** `setNodeGroup` reparents in one batch through `changeParent`, without the former second `setNodePositions` step. Its signature and the `set_node_group` agent tool are unchanged; `groupNodes` / `dissolveGroup` are unchanged.
-- **Behaviour:** the node selectors (`selectNode`, `selectInternalNode`, `selectInternalNodes`) notify on their own node's position and drag changes, which mutate in place. Unrelated nodes' changes still do not notify.
+- **Behaviour:** the node selectors (`selectNode`, `selectInternalNode`, `selectInternalNodes`) notify on their own node's position and drag changes (since E2a-1 these produce a new node object; nothing mutates in place). Unrelated nodes' changes still do not notify.
 - **Fixed:** touch pinch and drag-pan are now blocked during a connection drag (handle drag, edge reconnect). Wheel and trackpad zoom still work, as upstream (the pan/zoom filter lets wheel events through). The click-to-connect preview is deliberately excluded, so panning while a click connection is pending still works.
 - **Fixed:** with `panOnDrag` including `2`, a right-drag pan no longer fires `(paneContextMenu)`, and a plain right-click still fires it exactly once. In that mode it is emitted on mouseup and carries the `mouseup` event (not the native `contextmenu` event), as upstream does.
 - **Fixed:** `(paneContextMenu)` fires only when the right-click targets the pane itself, as React's Pane does. A right-click on a node, edge or the nodes-selection box used to fire it as well, next to `(nodeContextMenu)` / `(edgeContextMenu)` / `(selectionContextMenu)`. The browser menu is still suppressed anywhere in the pane.
 - **Fixed:** draggable nodes, every edge and the nodes-selection box carry `noPanClassName` (`nopan`), as in React. With `panOnDrag` including `2`, a right-drag starting on a node used to pan the view and emit `(paneContextMenu)` on mouseup. A drag starting on an edge or the nodes-selection box no longer pans, and with `panOnScroll` a wheel over them no longer pans.
 - **Fixed:** `setNodeGroup(id, null)` (and the `set_node_group` tool) clears `extent: 'parent'` when detaching, as `dissolveGroup` does. A detached node kept it and logged error 005 on every drag frame.
+
+#### React parity (E2a-1)
+
+Part 1: store semantics. angflow now ports React Flow 13's store: a flow is controlled or uncontrolled, writes through `NgFlowService` go through a batch queue, and the drag fast path is gone. Each breaking item below is a self-contained recipe: search, before → after, edge cases, verify. Items 1 and 2 break most apps.
+
+- **1. Controlled flows no longer apply changes internally (the frozen flow).**
+  - Search: `<ng-flow` elements with `[nodes]=` or `[edges]=` and no `[defaultNodes]` / `[defaultEdges]`, whose `(nodesChange)` / `(edgesChange)` handler is missing or does not assign `changes.applyTo(...)`. Regex: `\[nodes\]=|\[edges\]=`.
+  - Before → after: angflow applied every change, then emitted, so an `<ng-flow [nodes]="nodes">` with no handler still dragged, selected and deleted. Now the store only emits, and the host must apply, or the flow is frozen (nodes don't move, selection doesn't show, nothing deletes).
+    ```ts
+    import { Component } from '@angular/core';
+    import { NgFlowComponent, type Node, type Edge, type NodeChangeset, type EdgeChangeset } from '@angflow/angular';
+
+    @Component({
+      selector: 'app-flow',
+      imports: [NgFlowComponent],
+      template: `<ng-flow [nodes]="nodes" [edges]="edges" (nodesChange)="onNodesChange($event)" (edgesChange)="onEdgesChange($event)" />`,
+    })
+    export class AppFlow {
+      nodes: Node[] = [{ id: '1', position: { x: 0, y: 0 }, data: { label: 'A' } }];
+      edges: Edge[] = [];
+      onNodesChange(changes: NodeChangeset) { this.nodes = changes.applyTo(this.nodes); }
+      onEdgesChange(changes: EdgeChangeset) { this.edges = changes.applyTo(this.edges); }
+    }
+    ```
+    If you do not want to apply changes yourself, make the flow uncontrolled: replace `[nodes]="nodes"` with `[defaultNodes]="nodes"` and `[edges]="edges"` with `[defaultEdges]="edges"`. The store then applies changes before it emits the outputs. With signals use `nodes.update((n) => changes.applyTo(n))` in the handler and bind `[nodes]="nodes()"`.
+  - Edge cases:
+    - Nodes and edges are decided independently: `[nodes]` with `[defaultEdges]` is valid.
+    - `[defaultNodes]="[]"` / `[defaultEdges]="[]"` makes an empty uncontrolled flow that you drive with `NgFlowService` writes. A flow with neither `[nodes]` nor `[defaultNodes]` stores nothing, and writes from `inject(NgFlowService)` only emit (React behaves the same).
+    - With both `[defaultNodes]` and `[nodes]` bound, changes apply internally, defaults are adopted first, and a new `[nodes]` identity still overwrites the store.
+    - `[defaultNodes]` / `[defaultEdges]` are read once, at the first input-effect run (before: `ngOnInit`). Later changes to them are ignored.
+    - A bare `FlowStore` or `NgFlowProvider` with no `<ng-flow>` is controlled: writes only emit. `FlowStore.reset()` clears the flags; `detachFlow()` keeps them.
+    - Measurement (`measured`, handle bounds) still updates the internal lookup in every mode, so edges and `fitView` stay correct in a frozen flow. `selectNode` / `nodesInitialized`-style reads only see `measured` on the user node once the host applies the dimensions changes (`changes.applyTo(...)` does).
+    - Specs: seed a bare store with `store.setDefaultNodesAndEdges(nodes, edges)` and then `store.hasDefaultNodes.set(true)` / `store.hasDefaultEdges.set(true)` to get the old apply-internally behaviour.
+  - Verify: in dev mode a controlled host that does not apply gets `(error)` with code `'ng-controlled-frozen'` and a `console.warn` once, after the first position or select changeset (text: `[angflow]: <ng-flow> is controlled ([nodes] is bound) but [nodes] did not change after a position/select changeset was emitted, so the flow is frozen. Apply the changes in (nodesChange): nodes = changes.applyTo(nodes), or bind [defaultNodes] for an uncontrolled flow.`). Drag a node in the app: if it snaps back or doesn't move, the host isn't applying. Tests: `npx vitest run src/lib/services/flow-store.controlled.spec.ts`. Edges are not checked by the warning.
+- **2. Instance writes are queued; `updateNode*` / `updateEdge*` / `changeParent` emit `replace`.**
+  - Search: `getNodes\(\)|getNode\(|getEdges\(\)|getEdge\(` right after `setNodes|addNodes|updateNode|updateNodeData|setEdges|addEdges|updateEdge|updateEdgeData|changeParent` in the same tick. Also `getByType\('(position|data|update)'\)` and `type === '(position|data|update)'` in `(nodesChange)` / `(edgesChange)` handlers fed by service writes.
+  - Before → after:
+    ```ts
+    // reads
+    this.flow.addNodes(n); const d = this.flow.getNode(n.id)!.data;                          // before: sync
+    this.flow.addNodes(n); await Promise.resolve(); const d = this.flow.getNode(n.id)!.data; // after: queued, flushed on a microtask
+    // writes: prefer the updater form so writes in one tick compose
+    this.flow.setNodes((nodes) => nodes.map((x) => (x.id === id ? { ...x, selected: true } : x)));
+    // change handlers
+    changes.getByType('data')[0].data                // before
+    changes.getByType('replace')[0].item.data        // after: the merged node
+    ```
+    `setNodes` / `setEdges` take an array or an updater; `addNodes` / `addEdges` take one item or an array. The queue is flushed on a microtask and diffed into `add` / `replace` / `remove` changes: one changeset per flush, one version bump per queue. `deleteElements` and the viewport methods stay direct, as in React.
+  - Edge cases: a `replace` is emitted even when nothing differs (a new object is always built). Several updates to one node in one tick give one `replace`. A controlled flow only emits; the host must apply (item 1). Drag and selection still emit `position` / `select` changes. An unknown id emits nothing for nodes; a controlled edge flush emits an empty changeset (React quirk). The flush uses a microtask, not a layout effect (deviation, below).
+  - Verify: `npx vitest run src/lib/services/ng-flow.service.spec.ts` (describe "queued writes (React useReactFlow)"); in your tests add `await Promise.resolve()` after each write.
+- **3. `applyDimensionChanges` is removed.**
+  - Search: `applyDimensionChanges`.
+  - Before → after: `this.nodes.update((ns) => applyDimensionChanges(ns, changes));` → delete the call. `measured` stays live internally, and a host that re-binds nodes without `measured` keeps it (`userNode.measured ?? internalNode.measured`). To have `measured` in your own array, apply the whole changeset: `this.nodes = changes.applyTo(this.nodes)`.
+  - Edge cases: if your handler applied only some changes (for example kept `position` authority in a journal), apply the `dimensions` changes with `changes.getByType('dimensions')` and your own merge.
+  - Verify: tsc: `Module '"@angflow/angular"' has no exported member 'applyDimensionChanges'.`
+- **4. `triggerNodeChanges` / `triggerEdgeChanges` are renamed `emitNodeChanges` / `emitEdgeChanges` (internal).**
+  - Search: `triggerNodeChanges|triggerEdgeChanges`.
+  - Before → after: `store.triggerNodeChanges(changes)` → `store.emitNodeChanges(changes)`; same for edges. They are now `@internal`; the `getStoreItems()` keys follow. `emitNodeChanges(changes, { allowFastPath })` lost its second argument: the drag fast path and every in-place mutation of user nodes are gone, so hold no reference to a node object expecting `position` / `dragging` to change in place. Re-read from `(nodesChange)`, `getNodes()` or `getNode(id)`.
+  - Edge cases: `setNodePositions` (not animated) and the position tween still clamp top-level, origin-`[0,0]`, childless nodes to `[nodeExtent]` / `node.extent`. A direct position change is not clamped (as in React).
+  - Verify: tsc: `Property 'triggerNodeChanges' does not exist on type 'FlowStore'.` and, for the option, `Expected 1 arguments, but got 2.`
+- **5. `NgFlowService.batch()` is removed.**
+  - Search: `\.batch\(`.
+  - Before → after: `flow.batch(() => { flow.setNodes(a); flow.setEdges(b); })` → `flow.setNodes(a); flow.setEdges(b);` (delete the wrapper, keep the body). The queue already coalesces writes in one tick into one changeset per queue. `FlowStore.batch()` stays internal.
+  - Edge cases: code that read the store inside the wrapper must await the flush (item 2).
+  - Verify: tsc: `Property 'batch' does not exist on type 'NgFlowService'.`
+- **6. `getNodes()` / `getEdges()` / `toObject()` return shallow copies.**
+  - Search: `=== (this\.)?(flow|service|svc)\.getNodes\(\)`, `getNodes\(\)\.indexOf\(`, and code that mutates the returned array (`getNodes().push`, `.sort(` in place, `.splice(`).
+  - Before → after: mutating or identity-comparing the result no longer touches the store. Use `getNode(id)` / `getEdge(id)` for the live item, and `setNodes` / `updateNode` / `updateNodeData` to change it.
+  - Edge cases: the items inside the copy are the same objects; do not mutate them either (the host's `[nodes]` objects are never mutated by angflow).
+  - Verify: the "getNodes / getEdges / toObject copies" spec in `ng-flow.service.spec.ts`.
+- **7. Change middleware runs only on drag positions and the queue flush.**
+  - Search: `nodesChangeMiddleware\.set\(`, `edgesChangeMiddleware\.set\(`, `onNodesChangeMiddleware\(`, `onEdgesChangeMiddleware\(`.
+  - Before → after: node and edge middleware used to run on every emitted changeset. Now node middleware runs in `updateNodePositions` (pointer drag, arrow keys) before the emit, and on the node-queue flush. Edge middleware runs on the controlled edge-queue flush only. Selection, measurement, `deleteElements` removals, the position tween and `setNodePositions` go straight to emit. Move the logic:
+    ```ts
+    // a middleware that vetoed removals       -> use [onBeforeDelete]
+    // a middleware that blocked select changes -> filter in the controlled host:
+    onNodesChange(changes: NodeChangeset) {
+      for (const c of changes.getByType('select')) changes.remove(c);
+      this.nodes = changes.applyTo(this.nodes);
+    }
+    ```
+    Returning `[]` from node middleware on a drag means nothing is emitted or applied.
+  - Edge cases: edge middleware ran on selection before; it does not now. In uncontrolled flows the edge queue applies and emits nothing.
+  - Verify: `npx vitest run src/lib/services/flow-store.controlled.spec.ts` (middleware scope).
+- **8. Uncontrolled connect adds the edge; `(connect)` fires before the handle's `(onConnect)`.**
+  - Search: `(connect)=` handlers that call `addEdge` on a flow with `[defaultEdges]`.
+  - Before → after: remove that handler's `addEdge` (the store adds the edge, after merging `defaultEdgeOptions`; a duplicate is ignored silently, and no `(edgesChange)` is emitted for it). Controlled flows still add the edge in the host: `(connect)="edges = addEdge($event, edges)"`. Both the flow's `(connect)` and the handle's `(onConnect)` receive the merged params, in that order (before: the handle first).
+  - Edge cases: setting `[defaultEdgeOptions]` back to `undefined` now clears the store value (before it kept the old one).
+  - Verify: `npx vitest run src/lib/services/flow-store.controlled.spec.ts`; the connect specs for `connectExtended`.
+- **9. `fitView` is queued until the nodes are measured (an empty flow waits).**
+  - Search: `\.fitView\(` (especially `await ...fitView(`) and the Controls fit button.
+  - Before → after: `await flow.fitView()` on an empty or unmeasured flow now waits for nodes, as in React, instead of resolving `false` at once. Guard with a node count, or do not await: `if (flow.getNodes().length) await flow.fitView();`.
+  - Edge cases: a `fitView` before `panZoom` exists resolves once it is set (React's promise hangs: deviation, below). The agent `fit_view` tool and the `layout_nodes` fit never hang: on an empty or detached flow they return the no-op result (`zoom: NaN`, `ended: false`).
+  - Verify: `npx vitest run src/lib/services/ng-flow.service.fit.spec.ts`.
+- **10. `updateNodeInternals` is deferred to the next animation frame.**
+  - Search: `updateNodeInternals\(`.
+  - Before → after: `flow.updateNodeInternals(id); read(handleBounds)` → read after a frame (`await new Promise(requestAnimationFrame)`) or in the `(nodesChange)` `dimensions` change. Elements are collected synchronously with `.xy-flow__node[data-id="..."]` (no more clash with edge ids); measuring happens in `requestAnimationFrame` (synchronously where it does not exist). It no longer swaps `store.nodes()`: it bumps `version` and emits the `dimensions` changes, so read the lookup with `version()` or `NgFlowService.selectInternalNode(s)` rather than `store.nodes()` as a "measured" signal.
+  - Verify: the `updateNodeInternals` specs in `ng-flow.service.fit.spec.ts`.
+- **11. Agent bridge: `applied: false`, no restore changeset, event order, string labels.**
+  - Search (agent clients): results of `add_nodes` / `add_edges` used as arrays, `flow.history` / `flow.state` ordering assumptions, handlers that expect a `(nodesChange)` after a failed `apply_changes`, edge `label` typed `ReactNode`.
+  - Before → after: a mutating tool on a controlled host that did not apply the changes still resolves, but the result carries `applied: false` (key absent when applied): an object result gets the key; an array result becomes `{ items: [...], applied: false }`; `null` becomes `{ applied: false }`. Normalise: `const items = Array.isArray(r) ? r : r.items;`. The bridge also reports it through `onError` (`ctx.kind: 'dispatch'`).
+    - `apply_changes` runs every op on one draft and commits once. On failure nothing is committed: no `(nodesChange)` / `(edgesChange)`, no history entry. The JSON-RPC `-32603` error with `data.failedIndex` is the signal. A call interleaved at an op's `await` is overwritten by the batch commit (last writer wins).
+    - `flow.history` is emitted after the tool settles, so on a mounted flow `flow.state` now comes first. Do not depend on the order.
+    - Edge labels in agent payloads are `string | null`; the store keeps the original label.
+  - Verify: the "bridge on a controlled host that never applies" specs in `agent-bridge.spec.ts`. The mcp snapshot is regenerated (`apply_changes` and `dissolve_group` descriptions): `pnpm -F @angflow/mcp test`. See `packages/angular/AGENT_BRIDGE.md`, "Controlled vs uncontrolled hosts".
+- **12. `dissolveGroup` (and the other group helpers) compute first and write once.**
+  - Search: `dissolveGroup\(` with an `onBeforeDelete` that reads `getNode(child).parentId`; `(nodesChange)` handlers expecting a restore changeset after a vetoed dissolve; `getByType\('position'\)` or changeset-count assertions after `groupNodes\(` / `sizeGroupToChildren\(`; reads right after `setNodeCollapsed\(` / `toggleNodeCollapsed\(`.
+  - Before → after:
+    - `onBeforeDelete` now runs before the reparent, so children still report `parentId === groupId` inside it, and a veto emits nothing (no reparent changeset, no restore changeset). A narrowed set, a throwing hook or `deletable: false` also emit nothing. `dissolveGroup` can no longer delete its children.
+    - `groupNodes` emits one changeset (the group `add` plus a `replace` per member); `sizeGroupToChildren` emits one changeset of `replace` changes. Neither emits a separate `position` changeset any more. Read `getNode(groupId)` after `await Promise.resolve()`.
+    - `setNodeCollapsed` / `toggleNodeCollapsed` are queued: read the flag after a microtask or in `(nodesChange)`. Two toggles in one tick cancel out. `sizeGroupToChildren` on an unknown group is a no-op.
+  - Verify: `npx vitest run src/lib/services/ng-flow.service.spec.ts` (describes dissolveGroup, groupNodes, sizeGroupToChildren, collapse writers).
+- **New (React parity):**
+  - `injectOnNodesChangeMiddleware(fn, { injector }?)` / `injectOnEdgesChangeMiddleware(fn, { injector }?)`: register a middleware from an injection context (or pass `{ injector }`); it unregisters on destroy. Middleware maps are keyed by `string | symbol`.
+  - `setNodes` / `setEdges` accept an updater `(items) => items`; `NgFlowInstance` follows React's `GeneralHelpers`.
+  - Dev warning `'ng-controlled-frozen'` (item 1).
+  - FlowHistory `undo()` / `redo()` go through the queue and now work in controlled hosts (before they were silently reverted); they emit only the items that changed. They apply asynchronously (a microtask), `canUndo` / `canRedo` flip immediately.
+  - `<ng-flow>` JSDoc documents controlled vs uncontrolled and the frozen flow.
+- **Deviations from React 13 (Part 1):**
+
+  | Deviation | Reason |
+  |---|---|
+  | The queue flushes on a microtask, not in a layout effect | Angular has no "after state write, before paint" hook; the microtask is the closest equivalent and what Svelte uses |
+  | The queue array is swapped before `run` | React drops a write pushed from the flush's own handler, an upstream bug |
+  | Edge middleware runs on the edge queue | React registers it but never calls it, an upstream bug |
+  | `fitView` before panZoom resolves once panZoom is set | React's promise hangs, an upstream bug |
+  | Dev-mode warning `'ng-controlled-frozen'` | Agents need loud feedback, and Angular can't detect a missing output handler |
+
+- **Perf:** controlled drag frame time, production builds, Chromium 159: `/stress` (625 nodes) 43.9 → 42.7 ms median, zoneless-200 19.7 → 19.8 ms. No regression.
 
 ### Added (additive API)
 
