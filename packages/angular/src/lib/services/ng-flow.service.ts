@@ -28,6 +28,7 @@ import {
   type NodeChange,
   type EdgeChange,
   removeChange,
+  replaceChange,
   changeParentNode,
 } from '@angflow/system';
 
@@ -393,43 +394,54 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    * Size and position a group node to wrap its direct children (nodes with
    * `parentId === groupId`), keeping the children visually fixed. Sets the
    * group's `width`/`height` and moves its top-left to the wrapping box (with
-   * `opts.padding`/`headerHeight`/`minWidth`/`minHeight`). No-op if the group has
-   * no children. Immediate (not animated).
+   * `opts.padding`/`headerHeight`/`minWidth`/`minHeight`). No-op if the group is
+   * unknown or has no children. Not animated.
    *
-   * Resolves the box-origin ↔ child-coordinate feedback loop by capturing the
-   * children's absolute positions, then applying one combined absolute map (the
-   * group's new position + those child absolutes) — `setNodePositions` resolves
-   * each child against the group's NEW position from the same map, so the
-   * children's parent-relative positions shift to keep them visually pinned.
+   * Computes everything up front from the current lookup: the wrapping box, the
+   * group's new `position` (parent-relative when the group is nested) and each
+   * child's parent-relative position against the box, which keeps the children
+   * visually pinned. Then issues one queued `setNodes` updater, so the flush
+   * emits one changeset with a `replace` for the group and for each child. It
+   * never reads the store back.
+   *
+   * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
    */
   async sizeGroupToChildren(groupId: string, opts?: GroupBoundsOptions): Promise<void> {
+    const group = this.getInternalNode(groupId);
+    if (!group) return;
     const children = this.store.nodes()
       .filter((n) => n.parentId === groupId)
       .map((n) => this.getInternalNode(n.id))
       .filter((n): n is InternalNode<NodeType> => n != null);
     if (children.length === 0) return;
 
-    const members = children.map((c) => ({
-      position: c.internals.positionAbsolute,
-      measured: c.measured,
-      width: c.width,
-      height: c.height,
-    }));
-    const childAbsolute: Record<string, { x: number; y: number }> = {};
-    for (const c of children) {
-      childAbsolute[c.id] = { x: c.internals.positionAbsolute.x, y: c.internals.positionAbsolute.y };
-    }
+    const bounds = getGroupBounds(
+      children.map((c) => ({ position: c.internals.positionAbsolute, measured: c.measured, width: c.width, height: c.height })),
+      opts,
+    );
 
-    const bounds = getGroupBounds(members, opts);
-    this.updateNode(groupId, { width: bounds.width, height: bounds.height } as Partial<NodeType>);
-    this.store.flushQueues(); // TEMP(E2a-1 Task 8): the rewrite computes up front and writes once.
-    // animate:false — this is a synchronous pin; tweening would drift the children mid-flight.
-    // One combined absolute map: the group's new position + the children's
-    // (unchanged) absolutes. toRelativePositions resolves each child against the
-    // group's NEW position from this same map, keeping them visually pinned.
-    await this.setNodePositions(
-      { [groupId]: bounds.position, ...childAbsolute },
-      { coordinateSpace: 'absolute', animate: false },
+    // The group's new raw position: its parent-relative space when nested, measured with its new size.
+    const groupParent = group.parentId ? this.getInternalNode(group.parentId) : undefined;
+    const groupPosition = groupParent
+      ? this.absoluteToRelative(
+          { ...group, width: bounds.width, height: bounds.height },
+          bounds.position,
+          groupParent.internals.positionAbsolute,
+        )
+      : bounds.position;
+    // Each child keeps its drawn absolute, resolved against the group's NEW absolute (the box).
+    const childPositions = new Map<string, XYPosition>(
+      children.map((c) => [c.id, this.absoluteToRelative(c, c.internals.positionAbsolute, bounds.position)]),
+    );
+
+    this.setNodes((prev) =>
+      prev.map((n) => {
+        if (n.id === groupId) {
+          return { ...n, position: groupPosition, width: bounds.width, height: bounds.height };
+        }
+        const position = childPositions.get(n.id);
+        return position ? { ...n, position } : n;
+      }),
     );
   }
 
@@ -437,6 +449,14 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    * Create a `type:'group'` node wrapping the given nodes, reparent them into it,
    * and pin them visually (their absolute positions are preserved). Returns the
    * group id. The group box wraps members with `padding`/`headerHeight` insets.
+   *
+   * Computes the box and each member's position relative to it up front, then
+   * issues one queued `setNodes` updater: the flush emits one changeset with a
+   * `replace` per member and an `add` for the group, which is appended after its
+   * members. It never reads the store back.
+   *
+   * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
+   * `getNode(groupId)` right after still returns `undefined`, as with `addNodes`.
    */
   async groupNodes(
     nodeIds: string[],
@@ -449,20 +469,19 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     const members = nodeIds
       .map((id) => this.getInternalNode(id))
       .filter((n): n is InternalNode<NodeType> => n != null);
-    const abs: Record<string, { x: number; y: number }> = {};
+    const abs = new Map<string, XYPosition>();
     const memberBoxes: { position: { x: number; y: number }; measured?: { width?: number; height?: number }; width?: number | null; height?: number | null }[] = [];
     for (const m of members) {
       const a = this.getAbsolutePosition(m.id);
       if (!a) continue;
-      abs[m.id] = a;
+      abs.set(m.id, a);
       memberBoxes.push({ position: a, measured: m.measured, width: m.width, height: m.height });
     }
     const box = getGroupBounds(memberBoxes, {
       padding: opts?.padding ?? 20,
       headerHeight: opts?.headerHeight ?? 40,
     });
-    // One queued changeset: add the group node and reparent members together.
-    this.addNodes({
+    const groupNode = {
       id: groupId,
       type: 'group',
       position: box.position,
@@ -470,13 +489,23 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
       height: box.height,
       data: opts?.label != null ? { label: opts.label } : {},
       ...(opts?.collapsed != null ? { collapsed: opts.collapsed } : {}),
-    } as unknown as NodeType);
-    for (const m of members) this.updateNode(m.id, { parentId: groupId } as Partial<NodeType>);
-    this.store.flushQueues(); // TEMP(E2a-1 Task 8): the rewrite computes up front and writes once.
-    await this.setNodePositions(
-      { [groupId]: box.position, ...abs },
-      { coordinateSpace: 'absolute', animate: false },
-    );
+    } as unknown as NodeType;
+    // The group is top-level and drawn at `box.position`, so that is each member's new parent absolute.
+    const relative = new Map<string, XYPosition>();
+    for (const m of members) {
+      const a = abs.get(m.id);
+      if (a) relative.set(m.id, this.absoluteToRelative(m, a, box.position));
+    }
+
+    // One write: reparent and reposition the members, and append the group
+    // (adoptUserNodes resolves children listed before their parent).
+    this.setNodes((prev) => [
+      ...prev.map((n) => {
+        const position = relative.get(n.id);
+        return position ? { ...n, parentId: groupId, position } : n;
+      }),
+      groupNode,
+    ]);
     return groupId;
   }
 
@@ -509,82 +538,77 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
   /**
    * Remove a group node; its direct children survive. Returns the freed ids.
    *
-   * The children are first reparented to the group's own parent (top-level if
-   * it had none) in one raw `replace` write, staying where they are drawn
-   * (`internals.positionAbsolute`, including any `extent: 'parent'` clamp; the one
-   * exception is an `extent: 'parent'` child overhanging a grandparent, which the
-   * grandparent's clamp pulls inside). A
+   * The children are reparented to the group's own parent (top-level if it had
+   * none), staying where they are drawn (`internals.positionAbsolute`, including
+   * any `extent: 'parent'` clamp; the one exception is an `extent: 'parent'` child
+   * overhanging a grandparent, which the grandparent's clamp pulls inside). A
    * child of a top-level group loses `extent: 'parent'`; under a grandparent it
-   * keeps it. Only then is the group deleted, so `onBeforeDelete` sees just the
-   * group and its connected edges. If the group survives (a veto, a narrowing
-   * hook that keeps it, or a `deletable: false` group) the children's raw
-   * `parentId`/`position`/`extent` are restored and `[]` is returned. The
-   * intermediate reparent is visible in `(nodesChange)`.
+   * keeps it.
    *
-   * While an async `onBeforeDelete` is pending, the children are already
-   * reparented. A veto restores the parent/position/extent captured before the
-   * reparent, so a move made to a child in the meantime is reverted.
+   * The deletion set is computed first, with `getElementsToRemove` on a locally
+   * reparented copy of the nodes, so the cascade can never reach the children
+   * (a data-loss guard: nothing is written before the deletion set is known).
+   * `onBeforeDelete` therefore sees just the group and its connected edges, and
+   * runs before anything is emitted; while it is pending the children are still
+   * in the group. Then one node changeset carries a `replace` per child and the
+   * group's `remove` (after the edge removals, as in {@link deleteElements}),
+   * and `onEdgesDelete` / `onNodesDelete` / `onDelete` fire as for
+   * `deleteElements`. The reparent is computed from the store at that moment,
+   * after any pending queued write has been flushed, so writes issued before it
+   * (in the same tick, or while `onBeforeDelete` was pending) are not reverted.
+   *
+   * If the group survives (a veto, a narrowing hook that keeps it, or a
+   * `deletable: false` group) nothing is emitted and `[]` is returned. A
+   * throwing or rejecting `onBeforeDelete` propagates, with nothing emitted.
    */
   async dissolveGroup(groupId: string): Promise<string[]> {
     const group = this.getNode(groupId);
     if (!group) return [];
-    const newParentId = group.parentId;
-    const children = this.store.nodes().filter((n) => n.parentId === groupId);
 
-    // Capture while the group still exists.
-    const raw: Record<string, { parentId?: string; position: XYPosition; extent: NodeType['extent'] }> = {};
-    const next: Record<string, XYPosition> = {};
+    // The cascade runs on a copy where the children already sit outside the group.
+    const planned = this.planDissolve(groupId, group);
+    const reparented = this.store.nodes().map((n) => planned.get(n.id) ?? n);
+    const { nodes: matchedNodes, edges: matchedEdges } = await this.matchDeletion(
+      { nodes: [{ id: groupId } as NodeType] },
+      reparented,
+      this.store.edges(),
+    );
+    if (!matchedNodes.some((n) => n.id === groupId)) return [];
+
+    // Pending writes land first, so the reparent below starts from them.
+    this.store.flushQueues();
+    const deleted = new Set(matchedNodes.map((n) => n.id));
+    const children = [...this.planDissolve(groupId, this.getNode(groupId) ?? group).values()].filter(
+      (c) => !deleted.has(c.id),
+    );
+    this.emitDeletion(matchedNodes, matchedEdges, children.map((c) => replaceChange(c)));
+    return children.map((c) => c.id);
+  }
+
+  /**
+   * The direct children of `groupId`, reparented to `group.parentId` and positioned
+   * to stay where they are drawn, keyed by id. Reads the current lookup only.
+   */
+  private planDissolve(groupId: string, group: NodeType): Map<string, NodeType> {
+    const newParentId = group.parentId;
     const newParentPA = newParentId
       ? (this.getInternalNode(newParentId)?.internals.positionAbsolute ?? { x: 0, y: 0 })
       : { x: 0, y: 0 };
-    for (const c of children) {
-      raw[c.id] = { parentId: c.parentId, position: { ...c.position }, extent: c.extent };
+    const planned = new Map<string, NodeType>();
+    for (const c of this.store.nodes()) {
+      if (c.parentId !== groupId) continue;
       const internal = this.getInternalNode(c.id);
-      next[c.id] = internal
+      const position = internal
         ? this.absoluteToRelative(internal, internal.internals.positionAbsolute, newParentPA)
         : { x: c.position.x + group.position.x, y: c.position.y + group.position.y };
+      planned.set(c.id, {
+        ...c,
+        parentId: newParentId,
+        position,
+        ...(c.extent === 'parent' && newParentId === undefined ? { extent: undefined } : {}),
+      });
     }
-
-    if (children.length > 0) {
-      this.store.emitNodeChanges(
-        children.map((c) => ({
-          id: c.id,
-          type: 'replace',
-          item: {
-            ...c,
-            parentId: newParentId,
-            position: next[c.id],
-            ...(c.extent === 'parent' && newParentId === undefined ? { extent: undefined } : {}),
-          },
-        })) as NodeChange<NodeType>[],
-      );
-    }
-
-    const restore = (): void => {
-      const surviving = children.map((c) => this.getNode(c.id)).filter((n): n is NodeType => !!n);
-      if (surviving.length === 0) return;
-      this.store.emitNodeChanges(
-        surviving.map((current) => ({
-          id: current.id,
-          type: 'replace',
-          item: { ...current, ...raw[current.id] },
-        })) as NodeChange<NodeType>[],
-      );
-    };
-
-    let deletedNodes: NodeType[];
-    try {
-      ({ deletedNodes } = await this.deleteElements({ nodes: [{ id: groupId } as NodeType] }));
-    } catch (err) {
-      restore(); // a throwing/rejecting onBeforeDelete must not leave the children reparented
-      throw err;
-    }
-
-    if (!deletedNodes.some((n) => n.id === groupId)) {
-      restore();
-      return [];
-    }
-    return children.map((c) => this.getNode(c.id)).filter((n): n is NodeType => !!n).map((n) => n.id);
+    return planned;
   }
 
   /**
@@ -602,24 +626,26 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
   }
 
   /**
-   * Set a (group/parent) node's `collapsed` state. Emits a `replace` node change
-   * so controlled apps can journal it. angflow derives descendant hiding and
-   * crossing-edge rerouting from this flag.
+   * Set a (group/parent) node's `collapsed` state, through {@link updateNode}: the
+   * flush emits a `replace` change so controlled apps can journal it. angflow
+   * derives descendant hiding and crossing-edge rerouting from this flag. An
+   * unknown id is a no-op.
+   *
+   * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
    */
   setNodeCollapsed(id: string, collapsed: boolean): void {
-    this.store.flushQueues(); // TEMP(E2a-1 Task 8): becomes a queued updateNode.
-    const current = this.store.nodes().find((n) => n.id === id);
-    if (!current) return;
-    const next = { ...current, collapsed } as NodeType;
-    this.store.emitNodeChanges([{ id, type: 'replace', item: next }]);
+    this.updateNode(id, { collapsed } as Partial<NodeType>);
   }
 
-  /** Flip a node's `collapsed` state. No-op for unknown ids. */
+  /**
+   * Flip a node's `collapsed` state. No-op for unknown ids. The flip is an
+   * updater resolved at flush time, so it composes with the writes queued before
+   * it (two toggles in one tick cancel out).
+   *
+   * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
+   */
   toggleNodeCollapsed(id: string): void {
-    this.store.flushQueues(); // TEMP(E2a-1 Task 8): reads the node before its queued write.
-    const current = this.store.nodes().find((n) => n.id === id);
-    if (!current) return;
-    this.setNodeCollapsed(id, !current.collapsed);
+    this.updateNode(id, (node) => ({ collapsed: !node.collapsed }) as Partial<NodeType>);
   }
 
   /**
@@ -1014,31 +1040,58 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    *          `onBeforeDelete` vetoed the deletion).
    */
   async deleteElements(params: DeleteElementsOptions): Promise<{ deletedNodes: NodeType[]; deletedEdges: EdgeType[] }> {
+    const { nodes: matchingNodes, edges: matchingEdges } = await this.matchDeletion(params, this.store.nodes(), this.store.edges());
+    this.emitDeletion(matchingNodes, matchingEdges);
+    return { deletedNodes: matchingNodes, deletedEdges: matchingEdges };
+  }
+
+  /**
+   * The deletion set for `params` over `nodes` / `edges`: `getElementsToRemove`
+   * with the host's `onBeforeDelete`, which is never asked about an empty set.
+   */
+  private matchDeletion(
+    params: DeleteElementsOptions,
+    nodes: NodeType[],
+    edges: EdgeType[],
+  ): Promise<{ nodes: NodeType[]; edges: EdgeType[] }> {
     const hook = this.store.onBeforeDelete;
-    const { nodes: matchingNodes, edges: matchingEdges } = await getElementsToRemove<NodeType, EdgeType>({
+    return getElementsToRemove<NodeType, EdgeType>({
       nodesToRemove: (params.nodes ?? []) as Partial<NodeType>[],
       edgesToRemove: (params.edges ?? []) as Partial<EdgeType>[],
-      nodes: this.store.nodes(),
-      edges: this.store.edges(),
+      nodes,
+      edges,
       // Angflow never asks the host about an empty set.
       onBeforeDelete: hook
         ? async (p) => (p.nodes.length === 0 && p.edges.length === 0 ? true : hook(p))
         : undefined,
     });
+  }
 
+  /**
+   * Emit a matched deletion, as React's `deleteElements`: `onEdgesDelete` and the
+   * edge removals, then `onNodesDelete` and the node removals, then `onDelete`.
+   * `extraNodeChanges` (dissolveGroup's reparent) lead the node changeset, so they
+   * land in the same changeset as the removals; they are emitted only alongside
+   * node removals.
+   *
+   * Ported from React `packages/react/src/hooks/useReactFlow.ts:179-198`.
+   */
+  private emitDeletion(
+    matchingNodes: NodeType[],
+    matchingEdges: EdgeType[],
+    extraNodeChanges: NodeChange<NodeType>[] = [],
+  ): void {
     if (matchingEdges.length > 0) {
       this.store.onEdgesDelete?.(matchingEdges);
       this.store.emitEdgeChanges(matchingEdges.map((e) => removeChange(e.id)));
     }
     if (matchingNodes.length > 0) {
       this.store.onNodesDelete?.(matchingNodes);
-      this.store.emitNodeChanges(matchingNodes.map((n) => removeChange(n.id)));
+      this.store.emitNodeChanges([...extraNodeChanges, ...matchingNodes.map((n) => removeChange(n.id))]);
     }
     if (matchingNodes.length > 0 || matchingEdges.length > 0) {
       this.store.onDelete?.({ nodes: matchingNodes, edges: matchingEdges });
     }
-
-    return { deletedNodes: matchingNodes, deletedEdges: matchingEdges };
   }
 
   // ── Spatial Queries ───────────────────────────────────────────────────

@@ -652,6 +652,7 @@ export class AngflowAgentBridge {
       const padding = typeof params['padding'] === 'number' ? (params['padding'] as number) : undefined;
       const headerHeight = typeof params['headerHeight'] === 'number' ? (params['headerHeight'] as number) : undefined;
       await flow.groupNodes(nodeIds, { groupId, label, collapsed, padding, headerHeight });
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return { groupId };
     });
 
@@ -680,6 +681,7 @@ export class AngflowAgentBridge {
       const collapsed = params['collapsed'];
       if (typeof collapsed !== 'boolean') throw new InvalidParamsError('Param "collapsed" must be a boolean.');
       flow.setNodeCollapsed(groupId, collapsed);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return { groupId, collapsed };
     });
 

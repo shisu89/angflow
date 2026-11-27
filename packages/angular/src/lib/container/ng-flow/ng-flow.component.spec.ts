@@ -716,6 +716,77 @@ describe('NgFlowComponent controlled host that applies (React 13)', () => {
   });
 });
 
+@Component({
+  standalone: true,
+  imports: [NgFlowComponent],
+  template: `<ng-flow
+    [nodes]="nodes()"
+    [edges]="edges()"
+    (nodesChange)="nodes.set($event.applyTo(nodes()))"
+    (edgesChange)="edges.set($event.applyTo(edges()))"
+  />`,
+})
+class ApplyingControlledGroupHostComponent {
+  readonly nodes = signal<Node[]>(deepFreeze([
+    { id: 'g', type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400, data: {} },
+    { id: 'a', parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50, data: {} },
+    { id: 'b', parentId: 'g', extent: 'parent', position: { x: 200, y: 20 }, width: 50, height: 50, data: {} },
+    { id: 'x', position: { x: 600, y: 0 }, data: {} },
+  ] as Node[]));
+  readonly edges = signal<Edge[]>(deepFreeze([
+    { id: 'ab', source: 'a', target: 'b' },
+    { id: 'gx', source: 'g', target: 'x' },
+  ]));
+}
+
+describe('NgFlowComponent dissolveGroup in a controlled host that applies (data-loss guard)', () => {
+  beforeEach(() => {
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: false,
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [ApplyingControlledGroupHostComponent],
+      providers: [provideZonelessChangeDetection()],
+    });
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('the children survive where they are drawn; the group and its edges go; the child-to-child edge stays', async () => {
+    const fixture = TestBed.createComponent(ApplyingControlledGroupHostComponent);
+    fixture.detectChanges();
+    const flowDe = fixture.debugElement.query(By.directive(NgFlowComponent));
+    const store = (flowDe.componentInstance as NgFlowComponent).store;
+    const service = flowDe.injector.get(NgFlowService);
+    const host = fixture.componentInstance;
+    expect(store.hasDefaultNodes()).toBe(false);
+    const drawn = {
+      a: { ...store.nodeLookup.get('a')!.internals.positionAbsolute },
+      b: { ...store.nodeLookup.get('b')!.internals.positionAbsolute },
+    };
+
+    expect((await service.dissolveGroup('g')).sort()).toEqual(['a', 'b']);
+    await flushed();
+    fixture.detectChanges();
+
+    expect(host.nodes().map((n) => [n.id, n.parentId])).toEqual([
+      ['a', undefined],
+      ['b', undefined],
+      ['x', undefined],
+    ]);
+    expect(host.nodes().find((n) => n.id === 'b')!.extent).toBeUndefined();
+    expect(host.edges().map((e) => e.id)).toEqual(['ab']);
+    expect(store.nodes()).toBe(host.nodes());
+    expect(store.nodeLookup.get('a')!.internals.positionAbsolute).toEqual(drawn.a);
+    expect(store.nodeLookup.get('b')!.internals.positionAbsolute).toEqual(drawn.b);
+  });
+});
+
 describe('NgFlowComponent [defaultNodes] timing', () => {
   beforeEach(() => {
     vi.stubGlobal('ResizeObserver', FakeResizeObserver);

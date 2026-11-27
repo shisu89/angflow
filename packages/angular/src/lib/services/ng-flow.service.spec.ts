@@ -1917,6 +1917,43 @@ describe('collapse writers', () => {
     store.setNodes([{ id: 'g', data: {}, position: { x: 0, y: 0 } }]);
     expect(() => service.setNodeCollapsed('ghost', true)).not.toThrow();
   });
+
+  it('setNodeCollapsed is queued: nothing is emitted synchronously, and it composes with an earlier write', async () => {
+    store.setNodes([{ id: 'g', data: {}, position: { x: 0, y: 0 } }]);
+    const sets: unknown[][] = [];
+    store.onNodesChange = (c) => sets.push(c.toArray());
+    service.updateNodeData('g', { label: 'G' });
+    service.setNodeCollapsed('g', true);
+    expect(sets).toEqual([]);
+    expect(store.nodeLookup.get('g')!.collapsed).toBeUndefined();
+    await flushed();
+    expect(sets).toEqual([
+      [{ id: 'g', type: 'replace', item: { id: 'g', data: { label: 'G' }, position: { x: 0, y: 0 }, collapsed: true } }],
+    ]);
+  });
+
+  it('two toggleNodeCollapsed calls in one tick compose into one changeset that flips back', async () => {
+    store.setNodes([{ id: 'g', data: {}, position: { x: 0, y: 0 }, collapsed: true }]);
+    const sets: unknown[][] = [];
+    store.onNodesChange = (c) => sets.push(c.toArray());
+    service.toggleNodeCollapsed('g');
+    service.toggleNodeCollapsed('g');
+    expect(sets).toEqual([]);
+    await flushed();
+    expect(sets).toEqual([
+      [{ id: 'g', type: 'replace', item: { id: 'g', data: {}, position: { x: 0, y: 0 }, collapsed: true } }],
+    ]);
+    expect(store.nodeLookup.get('g')!.collapsed).toBe(true);
+  });
+
+  it('toggleNodeCollapsed on an unknown id emits nothing', async () => {
+    store.setNodes([{ id: 'g', data: {}, position: { x: 0, y: 0 } }]);
+    const sets: unknown[] = [];
+    store.onNodesChange = (c) => sets.push(c);
+    service.toggleNodeCollapsed('ghost');
+    await flushed();
+    expect(sets).toEqual([]);
+  });
 });
 
 describe('setNodePositions coordinateSpace', () => {
@@ -2151,6 +2188,37 @@ describe('sizeGroupToChildren', () => {
     expect(store.nodeLookup.get('g')!.position).toEqual({ x: 100, y: 90 });
   });
 
+  it('issues one queued write: one changeset with a replace for the group and each child', async () => {
+    store.setNodes([
+      { id: 'g', data: {}, position: { x: 100, y: 100 } },
+      { id: 'c1', data: {}, position: { x: 10, y: 10 }, parentId: 'g', width: 40, height: 20 },
+      { id: 'c2', data: {}, position: { x: 60, y: 30 }, parentId: 'g', width: 40, height: 20 },
+    ]);
+    const sets: unknown[][] = [];
+    store.onNodesChange = (c) => sets.push(c.toArray());
+    const done = service.sizeGroupToChildren('g', { padding: 10, headerHeight: 20 });
+    expect(sets).toEqual([]);
+    await done;
+    await flushed();
+    expect(sets).toEqual([
+      [
+        { id: 'g', type: 'replace', item: { id: 'g', data: {}, position: { x: 100, y: 90 }, width: 110, height: 70 } },
+        { id: 'c1', type: 'replace', item: { id: 'c1', data: {}, position: { x: 10, y: 20 }, parentId: 'g', width: 40, height: 20 } },
+        { id: 'c2', type: 'replace', item: { id: 'c2', data: {}, position: { x: 60, y: 40 }, parentId: 'g', width: 40, height: 20 } },
+      ],
+    ]);
+  });
+
+  it('is a no-op for an unknown group', async () => {
+    store.setNodes([{ id: 'c', data: {}, position: { x: 10, y: 10 }, parentId: 'ghost', width: 40, height: 20 }]);
+    const sets: unknown[] = [];
+    store.onNodesChange = (c) => sets.push(c);
+    await service.sizeGroupToChildren('ghost', { padding: 10 });
+    await flushed();
+    expect(sets).toEqual([]);
+    expect(store.nodeLookup.get('c')!.position).toEqual({ x: 10, y: 10 });
+  });
+
   describe('selectKeyPressed', () => {
     it('caches the signal per key set and registers document listeners once', () => {
       const addSpy = vi.spyOn(document, 'addEventListener');
@@ -2330,6 +2398,57 @@ describe('groupNodes', () => {
     expect(store.parentLookup.get(gid)?.has('b')).toBe(true);
     expect(store.nodeLookup.get('a')!.internals.positionAbsolute).toEqual({ x: before.a.x + 1000, y: before.a.y + 500 });
     expect(store.nodeLookup.get('b')!.internals.positionAbsolute).toEqual({ x: before.b.x + 1000, y: before.b.y + 500 });
+  });
+
+  it('issues one queued write: one changeset with the member replaces and the group add, nothing synchronous', async () => {
+    const store = TestBed.inject(FlowStore);
+    service.setNodes([
+      makeNode('a', { position: { x: 100, y: 100 }, width: 50, height: 50 }),
+      makeNode('b', { position: { x: 300, y: 200 }, width: 50, height: 50 }),
+    ]);
+    await flushed();
+    const sets: unknown[][] = [];
+    store.onNodesChange = (c) => sets.push(c.toArray());
+    const done = service.groupNodes(['a', 'b'], { groupId: 'g' });
+    expect(sets).toEqual([]);
+    expect(service.getNode('g')).toBeUndefined();
+    await expect(done).resolves.toBe('g');
+    await flushed();
+    // Box: members span (100,100)-(350,250); padding 20 and header 40 put the group at (80, 60), 290 x 210.
+    expect(sets).toEqual([
+      [
+        { id: 'g', type: 'add', item: { id: 'g', type: 'group', position: { x: 80, y: 60 }, width: 290, height: 210, data: {} } },
+        { id: 'a', type: 'replace', item: makeNode('a', { parentId: 'g', position: { x: 20, y: 40 }, width: 50, height: 50 }) },
+        { id: 'b', type: 'replace', item: makeNode('b', { parentId: 'g', position: { x: 220, y: 140 }, width: 50, height: 50 }) },
+      ],
+    ]);
+  });
+
+  it('in a controlled host that applies: one changeset, and the members land parented and pinned', async () => {
+    const store = TestBed.inject(FlowStore);
+    store.hasDefaultNodes.set(false);
+    let hostNodes: Node[] = [
+      makeNode('a', { position: { x: 100, y: 100 }, width: 50, height: 50 }),
+      makeNode('b', { position: { x: 300, y: 200 }, width: 50, height: 50 }),
+    ];
+    store.setNodes(hostNodes);
+    const sets: NodeChange[][] = [];
+    store.onNodesChange = (c) => {
+      sets.push(c.toArray());
+      hostNodes = c.applyTo(hostNodes);
+      store.setNodes(hostNodes);
+    };
+    await service.groupNodes(['a', 'b'], { groupId: 'g', label: 'G' });
+    await flushed();
+    expect(sets).toHaveLength(1);
+    expect(sets[0].map((c) => c.type)).toEqual(['add', 'replace', 'replace']);
+    expect(hostNodes.map((n) => [n.id, n.parentId])).toEqual([
+      ['a', 'g'],
+      ['b', 'g'],
+      ['g', undefined],
+    ]);
+    expect(service.getAbsolutePosition('a')).toEqual({ x: 100, y: 100 });
+    expect(service.getAbsolutePosition('b')).toEqual({ x: 300, y: 200 });
   });
 });
 
@@ -2534,14 +2653,22 @@ describe('dissolveGroup', () => {
     ]);
     await flushed();
     store.onBeforeDelete = async () => false;
+    const nodeSets: unknown[] = [];
+    const edgeSets: unknown[] = [];
+    store.onNodesChange = (c) => nodeSets.push(c);
+    store.onEdgesChange = (c) => edgeSets.push(c);
+    const before = store.nodes();
     const freed = await service.dissolveGroup('g');
     await flushed();
     expect(freed).toEqual([]);
+    expect(nodeSets).toHaveLength(0); // a veto emits nothing: no reparent, no restore
+    expect(edgeSets).toHaveLength(0);
+    expect(store.nodes()).toBe(before);
     expect(service.getNode('g')).toBeTruthy(); // group survives
     expect(service.getNode('a')?.parentId).toBe('g'); // child not detached
   });
 
-  it('reparents before deleting: onBeforeDelete sees only the group and its edges', async () => {
+  it('computes the deletion set on a reparented copy: onBeforeDelete sees only the group and its edges, before anything is emitted', async () => {
     service.setNodes([
       makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
       makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
@@ -2550,15 +2677,21 @@ describe('dissolveGroup', () => {
     await flushed();
     service.setEdges([makeEdge('gx', 'g', 'x'), makeEdge('ax', 'a', 'x')]);
     await flushed();
-    const seen: { nodes: string[]; edges: string[]; parentOfA?: string } = { nodes: [], edges: [] };
+    const emitted: string[] = [];
+    store.onNodesChange = () => emitted.push('nodes');
+    store.onEdgesChange = () => emitted.push('edges');
+    const seen: { nodes: string[]; edges: string[]; parentOfA?: string; emitted?: string[] } = { nodes: [], edges: [] };
     store.onBeforeDelete = async ({ nodes, edges }) => {
       seen.nodes = nodes.map((n) => n.id);
       seen.edges = edges.map((e) => e.id);
-      seen.parentOfA = service.getNode('a')?.parentId; // already reparented when the hook runs
+      seen.parentOfA = service.getNode('a')?.parentId; // nothing is emitted before the hook resolves
+      seen.emitted = [...emitted];
       return true;
     };
     expect(await service.dissolveGroup('g')).toEqual(['a']);
-    expect(seen).toEqual({ nodes: ['g'], edges: ['gx'], parentOfA: undefined });
+    expect(seen).toEqual({ nodes: ['g'], edges: ['gx'], parentOfA: 'g', emitted: [] });
+    expect(emitted).toEqual(['edges', 'nodes']);
+    expect(service.getNode('a')?.parentId).toBeUndefined();
     expect(service.getEdge('ax')).toBeTruthy();
   });
 
@@ -2633,48 +2766,65 @@ describe('dissolveGroup', () => {
     expect(service.getInternalNode('b')!.internals.positionAbsolute).toEqual(drawnB);
   });
 
-  it('a veto restores raw parentId, position and extent', async () => {
+  it('a veto emits nothing and leaves raw parentId, position and extent', async () => {
     service.setNodes([
       makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 200, height: 200 }),
       makeNode('a', { parentId: 'g', extent: 'parent', position: { x: 180, y: 10 }, width: 50, height: 50 }),
     ]);
     await flushed();
     store.onBeforeDelete = async () => false;
+    const nodeSets: unknown[] = [];
+    store.onNodesChange = (c) => nodeSets.push(c);
     expect(await service.dissolveGroup('g')).toEqual([]);
+    expect(nodeSets).toHaveLength(0);
     expect(service.getNode('g')).toBeTruthy();
     expect(service.getNode('a')).toMatchObject({ parentId: 'g', extent: 'parent', position: { x: 180, y: 10 } }); // raw, not re-clamped
   });
-  it('a narrowing onBeforeDelete that keeps the group restores the children', async () => {
+  it('a narrowing onBeforeDelete that keeps the group emits nothing and leaves the children', async () => {
     service.setNodes([
       makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
       makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
     ]);
     await flushed();
     store.onBeforeDelete = async () => ({ nodes: [], edges: [] });
+    const nodeSets: unknown[] = [];
+    store.onNodesChange = (c) => nodeSets.push(c);
     expect(await service.dissolveGroup('g')).toEqual([]);
+    expect(nodeSets).toHaveLength(0);
     expect(service.getNode('g')).toBeTruthy();
     expect(service.getNode('a')).toMatchObject({ parentId: 'g', position: { x: 100, y: 100 } });
   });
 
-  it('a throwing or rejecting onBeforeDelete restores the children and rethrows', async () => {
+  it('a throwing or rejecting onBeforeDelete emits nothing and rethrows', async () => {
     service.setNodes([
       makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
       makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
     ]);
     await flushed();
     store.onBeforeDelete = () => Promise.reject(new Error('boom'));
+    const nodeSets: unknown[] = [];
+    store.onNodesChange = (c) => nodeSets.push(c);
     await expect(service.dissolveGroup('g')).rejects.toThrow('boom');
+    expect(nodeSets).toHaveLength(0);
+    store.onBeforeDelete = () => {
+      throw new Error('sync boom');
+    };
+    await expect(service.dissolveGroup('g')).rejects.toThrow('sync boom');
+    expect(nodeSets).toHaveLength(0);
     expect(service.getNode('g')).toBeTruthy();
     expect(service.getNode('a')).toMatchObject({ parentId: 'g', position: { x: 100, y: 100 } });
   });
 
-  it('a deletable: false group restores the children', async () => {
+  it('a deletable: false group emits nothing and keeps the children', async () => {
     service.setNodes([
       makeNode('g', { type: 'group', deletable: false, position: { x: 50, y: 50 }, width: 400, height: 400 }),
       makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
     ]);
     await flushed();
+    const nodeSets: unknown[] = [];
+    store.onNodesChange = (c) => nodeSets.push(c);
     expect(await service.dissolveGroup('g')).toEqual([]);
+    expect(nodeSets).toHaveLength(0);
     expect(service.getNode('g')).toBeTruthy();
     expect(service.getNode('a')).toMatchObject({ parentId: 'g', position: { x: 100, y: 100 } });
   });
@@ -2692,6 +2842,156 @@ describe('dissolveGroup', () => {
     expect(service.getNode('inner')).toBeTruthy();
     expect(service.getNode('inner')?.parentId).toBeUndefined();
     expect(service.getNode('a')?.parentId).toBe('inner');
+  });
+
+  it('emits one node changeset with the children replaces and the group remove, after the edge removals', async () => {
+    service.setNodes([
+      makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
+      makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
+      makeNode('x', { position: { x: 600, y: 0 } }),
+    ]);
+    service.setEdges([makeEdge('gx', 'g', 'x'), makeEdge('ax', 'a', 'x')]);
+    await flushed();
+    const sets: [string, unknown[]][] = [];
+    store.onNodesChange = (c) => sets.push(['nodes', c.toArray()]);
+    store.onEdgesChange = (c) => sets.push(['edges', c.toArray()]);
+    const deleted: string[] = [];
+    store.onEdgesDelete = (es) => deleted.push(...es.map((e) => `edge:${e.id}`));
+    store.onNodesDelete = (ns) => deleted.push(...ns.map((n) => `node:${n.id}`));
+    store.onDelete = () => deleted.push('onDelete');
+    expect(await service.dissolveGroup('g')).toEqual(['a']);
+    expect(sets).toEqual([
+      ['edges', [{ id: 'gx', type: 'remove' }]],
+      [
+        'nodes',
+        [
+          { id: 'a', type: 'replace', item: makeNode('a', { parentId: undefined, position: { x: 150, y: 150 }, width: 50, height: 50 }) },
+          { id: 'g', type: 'remove' },
+        ],
+      ],
+    ]);
+    expect(deleted).toEqual(['edge:gx', 'node:g', 'onDelete']);
+  });
+
+  it('a write queued in the same tick, before or after the call, is not reverted by the reparent', async () => {
+    service.setNodes([
+      makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
+      makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
+      makeNode('b', { parentId: 'g', position: { x: 200, y: 200 }, width: 50, height: 50 }),
+    ]);
+    await flushed();
+    service.updateNodeData('a', { before: true });
+    const done = service.dissolveGroup('g');
+    service.updateNodeData('b', { after: true });
+    expect((await done).sort()).toEqual(['a', 'b']);
+    await flushed();
+    expect(service.getNode('g')).toBeUndefined();
+    expect(service.getNode('a')).toMatchObject({ parentId: undefined, data: { before: true } });
+    expect(service.getNode('b')).toMatchObject({ parentId: undefined, data: { after: true } });
+    expect(service.getAbsolutePosition('a')).toEqual({ x: 150, y: 150 });
+    expect(service.getAbsolutePosition('b')).toEqual({ x: 250, y: 250 });
+  });
+
+  it('a child moved while an async onBeforeDelete is pending stays where it was moved', async () => {
+    service.setNodes([
+      makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
+      makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
+    ]);
+    await flushed();
+    store.onBeforeDelete = async () => {
+      service.updateNode('a', { position: { x: 10, y: 20 } });
+      await flushed();
+      return true;
+    };
+    expect(await service.dissolveGroup('g')).toEqual(['a']);
+    expect(service.getNode('a')?.parentId).toBeUndefined();
+    expect(service.getAbsolutePosition('a')).toEqual({ x: 60, y: 70 });
+  });
+
+  describe('data-loss guard: the children survive', () => {
+    const seed = (): { nodes: Node[]; edges: Edge[] } => ({
+      nodes: [
+        makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
+        makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
+        makeNode('b', { parentId: 'g', extent: 'parent', position: { x: 200, y: 20 }, width: 50, height: 50 }),
+        makeNode('x', { position: { x: 600, y: 0 } }),
+      ],
+      edges: [makeEdge('ab', 'a', 'b'), makeEdge('gx', 'g', 'x'), makeEdge('xg', 'x', 'g')],
+    });
+
+    /** A controlled host: holds the arrays, applies each changeset (now, or on a microtask) and re-binds them. */
+    function controlledHost(apply: 'sync' | 'microtask') {
+      const host = seed();
+      store.hasDefaultNodes.set(false);
+      store.hasDefaultEdges.set(false);
+      store.setNodes(host.nodes);
+      store.setEdges(host.edges);
+      const run = (fn: () => void) => (apply === 'sync' ? fn() : queueMicrotask(fn));
+      store.onNodesChange = (c) =>
+        run(() => {
+          host.nodes = c.applyTo(host.nodes);
+          store.setNodes(host.nodes);
+        });
+      store.onEdgesChange = (c) =>
+        run(() => {
+          host.edges = c.applyTo(host.edges);
+          store.setEdges(host.edges);
+        });
+      return host;
+    }
+
+    async function dissolveAndCheck(read: () => { nodes: Node[]; edges: Edge[] }): Promise<void> {
+      const drawn = {
+        a: { ...service.getInternalNode('a')!.internals.positionAbsolute },
+        b: { ...service.getInternalNode('b')!.internals.positionAbsolute },
+      };
+      expect((await service.dissolveGroup('g')).sort()).toEqual(['a', 'b']);
+      await flushed();
+      await flushed();
+      const { nodes, edges } = read();
+      expect(nodes.map((n) => n.id).sort()).toEqual(['a', 'b', 'x']);
+      expect(nodes.find((n) => n.id === 'a')).toMatchObject({ parentId: undefined });
+      expect(nodes.find((n) => n.id === 'b')).toMatchObject({ parentId: undefined, extent: undefined });
+      expect(edges.map((e) => e.id)).toEqual(['ab']);
+      expect(service.getInternalNode('a')!.internals.positionAbsolute).toEqual(drawn.a);
+      expect(service.getInternalNode('b')!.internals.positionAbsolute).toEqual(drawn.b);
+    }
+
+    it('(a) in an uncontrolled flow', async () => {
+      const { nodes, edges } = seed();
+      service.setNodes(nodes);
+      service.setEdges(edges);
+      await flushed();
+      await dissolveAndCheck(() => ({ nodes: store.nodes(), edges: store.edges() }));
+    });
+
+    it('(b) in a controlled host that applies inside its handler', async () => {
+      const host = controlledHost('sync');
+      await dissolveAndCheck(() => host);
+      expect(store.nodes()).toBe(host.nodes);
+    });
+
+    it('(c) in a controlled host that applies asynchronously', async () => {
+      const host = controlledHost('microtask');
+      await dissolveAndCheck(() => host);
+      expect(store.nodes()).toBe(host.nodes);
+    });
+
+    it('a veto in a controlled host emits nothing and the host arrays stay identical', async () => {
+      const host = controlledHost('sync');
+      const before = host.nodes;
+      const sets: unknown[] = [];
+      const apply = store.onNodesChange!;
+      store.onNodesChange = (c) => {
+        sets.push(c);
+        apply(c);
+      };
+      store.onBeforeDelete = async () => false;
+      expect(await service.dissolveGroup('g')).toEqual([]);
+      await flushed();
+      expect(sets).toHaveLength(0);
+      expect(host.nodes).toBe(before);
+    });
   });
 });
 
