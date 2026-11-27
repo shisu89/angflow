@@ -450,7 +450,7 @@ onNodesChange(changes: NodeChangeset<MyNode>) {
 }
 ```
 
-In an uncontrolled flow (`[defaultNodes]` / `[defaultEdges]`) changes are applied before emitting; in a controlled flow (`[nodes]` / `[edges]`) nothing is applied and your handler must do it (see [Controlled vs uncontrolled](#controlled-vs-uncontrolled)). Either way, as in React Flow, clearing or removing changes inside a handler does not cancel anything (that is Svelte Flow-only behaviour).
+In an uncontrolled flow (`[defaultNodes]` / `[defaultEdges]`) changes are applied before emitting, so clearing or removing changes inside a handler cancels nothing (as in React Flow). In a controlled flow (`[nodes]` / `[edges]`) nothing is applied and your handler must do it (see [Controlled vs uncontrolled](#controlled-vs-uncontrolled)); there, `changes.remove(c)` or `changes.clear()` before `changes.applyTo(...)` does cancel those changes, because your `applyTo` is the only apply.
 
 ## Animations
 
