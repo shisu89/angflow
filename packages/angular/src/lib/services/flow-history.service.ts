@@ -14,6 +14,23 @@ type HistorySnapshot<N, E> = { nodes: N[]; edges: E[] };
  * It is independent of the agent bridge's own history (which tracks agent tool
  * calls); use this for user-driven undo/redo in the app UI.
  *
+ * **Controlled flows: one history call per render.** `commit()`, `transaction()`,
+ * `undo()` and `redo()` read the store synchronously (after flushing the queue).
+ * In a controlled flow the host applies each changeset to its own array, and the
+ * store sees it only when `[nodes]` / `[edges]` re-bind at the next render. A
+ * second call before that render reads the old store:
+ * - two `undo()` (or `redo()`) calls in one tick reach the right state, but the
+ *   redo (or undo) stack records the state before the first call twice, so the
+ *   next `redo()` skips the intermediate step;
+ * - a `transaction()` / `commit()` right after a change that hasn't re-bound
+ *   records the state before that change, so one `undo()` reverts both.
+ * Button clicks are always a render apart, so UI-driven undo/redo is unaffected.
+ * For several steps from code, wait for a render between calls, for example
+ * `await new Promise<void>((r) => afterNextRender(() => r(), { injector }))`.
+ * Uncontrolled flows (`[defaultNodes]` / `[defaultEdges]`) apply synchronously on
+ * the flush and have no such limit. (`undo()` / `redo()` stay synchronous and
+ * return `boolean`, so they can't wait for the render themselves.)
+ *
  * @example
  * ```ts
  * private history = inject(FlowHistoryService);
@@ -65,7 +82,8 @@ export class FlowHistoryService<NodeType extends Node = Node, EdgeType extends E
   /**
    * Record the current state as a restore point (discarding any redo stack).
    * Call this immediately BEFORE applying a change you want to be undoable.
-   * Prefer `transaction(...)`, which does this for you.
+   * Prefer `transaction(...)`, which does this for you. In a controlled flow, call it
+   * after the previous change has re-bound (see the class docs).
    */
   commit(): void {
     this.past.push(this.snapshot());
@@ -86,7 +104,8 @@ export class FlowHistoryService<NodeType extends Node = Node, EdgeType extends E
    * Applied asynchronously: the restore is queued and lands on the next microtask, while
    * `canUndo` / `canRedo` flip immediately. In a controlled flow the restore is emitted as
    * `(nodesChange)` / `(edgesChange)` changes that the host must apply, like any other change;
-   * a host that doesn't apply them is frozen and the undo has no visible effect.
+   * a host that doesn't apply them is frozen and the undo has no visible effect. In a controlled
+   * flow, call it at most once per render (see the class docs).
    */
   undo(): boolean {
     const previous = this.past.pop();
@@ -97,7 +116,10 @@ export class FlowHistoryService<NodeType extends Node = Node, EdgeType extends E
     return true;
   }
 
-  /** Redo the last undone change. Returns true if something was redone. Applied asynchronously, like {@link undo}. */
+  /**
+   * Redo the last undone change. Returns true if something was redone. Applied asynchronously, like
+   * {@link undo}, and in a controlled flow also at most once per render.
+   */
   redo(): boolean {
     const next = this.future.pop();
     if (!next) return false;

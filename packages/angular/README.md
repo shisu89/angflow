@@ -390,7 +390,21 @@ flow.getNode('4');              // the node (uncontrolled, or a host that applie
 
 Prefer the updater form, so several writes in one tick compose: `flow.setNodes((nodes) => nodes.map((n) => (n.id === id ? { ...n, selected: true } : n)))`. `getNodes()` / `getEdges()` / `toObject()` return shallow copies (`getNode(id)` / `getEdge(id)` return the live item). To drive a flow only through the service, with no host arrays, bind `[defaultNodes]="[]"` and `[defaultEdges]="[]"`; with neither input bound, writes only emit and nothing is stored.
 
-`fitView()` waits until the nodes are measured (on an empty flow it keeps waiting), and `updateNodeInternals` measures in the next animation frame.
+`fitView()` waits until the nodes are measured, as in React: on an empty flow it keeps waiting, and so it does while a node that isn't `hidden` has never been measured (for example one that never renders, off-screen under `onlyRenderVisibleElements`). Children of a collapsed group don't count. Don't `await` it on a path that must finish. `updateNodeInternals` measures in the next animation frame.
+
+#### Undo / redo (`FlowHistoryService`)
+
+Provide `FlowHistoryService` next to `<ng-flow>`, wrap undoable writes in `history.transaction(() => ...)`, and bind `history.undo()` / `history.redo()` to buttons (`canUndo()` / `canRedo()` are signals). Restores go through the queue, so they apply on the next microtask and a controlled host must apply them like any change. In a controlled flow, make at most one history call per render: the store sees the host's re-bind only at the next render, so a second `undo()` in the same tick records a wrong redo point, and a `transaction()` right after an unbound change merges both into one undo step. From code, wait for a render between calls:
+
+```typescript
+import { afterNextRender, inject, Injector } from '@angular/core';
+
+const injector = inject(Injector);
+const rendered = () => new Promise<void>((r) => afterNextRender(() => r(), { injector }));
+history.undo();
+await rendered();
+history.undo();
+```
 
 #### Change middleware
 
@@ -404,7 +418,7 @@ import { injectOnNodesChangeMiddleware, injectOnEdgesChangeMiddleware } from '@a
 @Component({ selector: 'app-middleware', standalone: true, template: '' })
 export class MiddlewareHost {
   constructor() {
-    // Node middleware runs on drag positions and on the node-queue flush.
+    // Node middleware runs on drag positions, arrow-key moves and the node-queue flush.
     injectOnNodesChangeMiddleware((changes) => changes.filter((c) => c.type !== 'position' || c.id !== 'locked'));
     // Edge middleware runs on the controlled edge-queue flush.
     injectOnEdgesChangeMiddleware((changes) => changes);

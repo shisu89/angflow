@@ -247,6 +247,72 @@ describe('FlowHistoryService in a controlled host', () => {
     expect(changes[0][0]).toMatchObject({ type: 'replace', id: 'b' });
   });
 
+  describe('several undos before the host re-binds (documented limitation)', () => {
+    const moveC = (n: Node): Node => (n.id === 'c' ? { ...n, position: { x: 700, y: 70 } } : n);
+    const positions = (nodes: Node[]) => Object.fromEntries(nodes.map((n) => [n.id, n.position]));
+    const s0 = { a: { x: 0, y: 0 }, b: { x: 100, y: 0 }, c: { x: 200, y: 0 } };
+    const s1 = { ...s0, b: { x: 500, y: 50 } };
+    const s2 = { ...s1, c: { x: 700, y: 70 } };
+
+    async function twoSteps() {
+      const fixture = await mount(ControlledHistoryHost);
+      const host = fixture.componentInstance;
+      host.history.transaction(() => host.service.setNodes((ns) => ns.map(moveB)));
+      await host.service.whenSettled();
+      host.history.transaction(() => host.service.setNodes((ns) => ns.map(moveC)));
+      await host.service.whenSettled();
+      expect(positions(host.nodes())).toEqual(s2);
+      return { host };
+    }
+
+    it('two undos in one tick reach the start, but the redo stack records the pre-undo state twice', async () => {
+      const { host } = await twoSteps();
+      expect(host.history.undo()).toBe(true);
+      expect(host.history.undo()).toBe(true);
+      await host.service.whenSettled();
+      expect(positions(host.nodes())).toEqual(s0);
+
+      // The second undo read the store before the first restore had re-bound, so both redo
+      // entries are the state before the first undo: redo skips s1.
+      expect(host.history.redo()).toBe(true);
+      await host.service.whenSettled();
+      expect(positions(host.nodes())).toEqual(s2);
+      expect(host.history.redo()).toBe(true);
+      await host.service.whenSettled();
+      expect(positions(host.nodes())).toEqual(s2);
+      expect(host.history.canRedo()).toBe(false);
+    });
+
+    it('a transaction before the previous change has re-bound records a stale restore point: one undo reverts both', async () => {
+      const fixture = await mount(ControlledHistoryHost);
+      const host = fixture.componentInstance;
+      host.history.transaction(() => host.service.setNodes((ns) => ns.map(moveB)));
+      await flushed(); // flushed and applied by the host, not re-bound yet
+      host.history.transaction(() => host.service.setNodes((ns) => ns.map(moveC)));
+      await host.service.whenSettled();
+      expect(positions(host.nodes())).toEqual(s2);
+      host.history.undo();
+      await host.service.whenSettled();
+      expect(positions(host.nodes())).toEqual(s0);
+    });
+
+    it('waiting for a render between undos (the documented workaround) steps back and forth one change at a time', async () => {
+      const { host } = await twoSteps();
+      host.history.undo();
+      await host.service.whenSettled();
+      expect(positions(host.nodes())).toEqual(s1);
+      host.history.undo();
+      await host.service.whenSettled();
+      expect(positions(host.nodes())).toEqual(s0);
+      host.history.redo();
+      await host.service.whenSettled();
+      expect(positions(host.nodes())).toEqual(s1);
+      host.history.redo();
+      await host.service.whenSettled();
+      expect(positions(host.nodes())).toEqual(s2);
+    });
+  });
+
   it('undo in a frozen host (changes not applied) emits and changes nothing visible', async () => {
     const fixture = await mount(ControlledHistoryHost);
     const host = fixture.componentInstance;
