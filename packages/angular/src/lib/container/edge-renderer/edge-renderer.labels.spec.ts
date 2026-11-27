@@ -10,6 +10,7 @@ import { EdgeRendererComponent } from './edge-renderer.component';
 import { FlowStore } from '../../services/flow-store.service';
 import { BezierEdgeComponent } from '../../components/edges/bezier-edge.component';
 import type { Edge } from '../../types';
+import { seedUncontrolled } from '../../testing/flow-test-helpers';
 
 function makeEdge(overrides: Partial<Edge> = {}): Edge {
   return { id: 'e1', source: 'a', target: 'b', label: 'hello', ...overrides };
@@ -27,6 +28,7 @@ describe('EdgeRendererComponent built-in edge labels', () => {
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     store.setNodes([
       { id: 'a', data: {}, position: { x: 0, y: 0 } },
       { id: 'b', data: {}, position: { x: 0, y: 200 } },

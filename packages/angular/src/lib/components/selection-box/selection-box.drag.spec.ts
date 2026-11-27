@@ -5,6 +5,7 @@ import * as system from '@angflow/system';
 import { SelectionBoxComponent } from './selection-box.component';
 import { FlowStore } from '../../services/flow-store.service';
 import type { Node } from '../../types';
+import { seedUncontrolled } from '../../testing/flow-test-helpers';
 
 function makeNode(id: string, x: number, y: number, selected = false): Node {
   return { id, position: { x, y }, data: {}, type: 'default', selected };
@@ -21,6 +22,7 @@ describe('SelectionBoxComponent — selection drag', () => {
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     fixture = TestBed.createComponent(SelectionBoxComponent);
   });
 

@@ -17,6 +17,7 @@ import { TemplateNodeComponent } from '../../components/nodes/template-node.comp
 import { DefaultNodeComponent } from '../../components/nodes/default-node.component';
 import { InputNodeComponent } from '../../components/nodes/input-node.component';
 import type { Node, InternalNode } from '../../types';
+import { seedUncontrolled } from '../../testing/flow-test-helpers';
 
 // A user component on the legacy @Input() path — the back-compat pin. It still
 // receives flat inputs from getNodeInputs (declared set is non-empty), so the
@@ -43,6 +44,7 @@ describe('NodeRendererComponent.getNodeInjector', () => {
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     const fixture = TestBed.createComponent(NodeRendererComponent);
     component = fixture.componentInstance;
   });
@@ -115,6 +117,7 @@ describe('NodeRendererComponent.getNodeInputs / context isConnectable', () => {
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     const fixture = TestBed.createComponent(NodeRendererComponent);
     component = fixture.componentInstance;
   });
@@ -170,6 +173,7 @@ describe('node template resolution', () => {
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     fixture = TestBed.createComponent(NodeRendererComponent);
     component = fixture.componentInstance;
   });
@@ -249,6 +253,7 @@ describe('entry animation tracking', () => {
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     fixture = TestBed.createComponent(NodeRendererComponent);
     component = fixture.componentInstance;
   });
@@ -325,6 +330,7 @@ describe('getNodeInputs cache keying (per-node, not global version)', () => {
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     const fixture = TestBed.createComponent(NodeRendererComponent);
     fixture.componentRef.setInput('customNodeTypes', { legacy: LegacyInputNodeComponent });
     component = fixture.componentInstance;
@@ -384,6 +390,7 @@ describe('onNodeKeyDown selection guards', () => {
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     component = TestBed.createComponent(NodeRendererComponent).componentInstance;
   });
 
@@ -488,6 +495,7 @@ describe('built-in node renders + live-updates through the per-node injector', (
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     fixture = TestBed.createComponent(NodeRendererComponent);
   });
 
@@ -547,6 +555,7 @@ describe('getNodeInputs short-circuit (zero-input components)', () => {
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     component = TestBed.createComponent(NodeRendererComponent).componentInstance;
   });
 
@@ -598,6 +607,7 @@ describe('NodeRendererComponent.onNodeFocus — autopan is keyboard-only', () =>
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     component = TestBed.createComponent(NodeRendererComponent).componentInstance;
   });
 

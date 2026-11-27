@@ -4,6 +4,7 @@ import { SelectionMode } from '@angflow/system';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FlowStore } from '../../services/flow-store.service';
 import { PaneComponent } from './pane.component';
+import { seedUncontrolled } from '../../testing/flow-test-helpers';
 
 class FakeResizeObserver {
   observe(): void {}
@@ -106,6 +107,7 @@ describe('PaneComponent box selection auto-pan', () => {
     fixture = TestBed.createComponent(PaneComponent);
     pane = fixture.componentInstance;
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     paneElement = fixture.nativeElement as HTMLElement;
     setSignalInput(pane, 'selectionOnDrag', true);
     // selectionOnDrag applies only when the primary button does not pan (upstream).

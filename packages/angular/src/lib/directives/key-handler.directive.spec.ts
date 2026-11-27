@@ -12,6 +12,7 @@ import { KeyHandlerDirective } from './key-handler.directive';
 import { FlowStore } from '../services/flow-store.service';
 import { NgFlowService } from '../services/ng-flow.service';
 import type { Node, Edge } from '../types';
+import { seedUncontrolled } from '../testing/flow-test-helpers';
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 
@@ -46,6 +47,7 @@ describe('KeyHandlerDirective select-all', () => {
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     const fixture = TestBed.createComponent(HostComponent);
     fixture.detectChanges();
     directive = fixture.debugElement
@@ -229,6 +231,7 @@ describe('KeyHandlerDirective key combinations', () => {
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     fixture = TestBed.createComponent(HostComponent);
     fixture.detectChanges();
     directive = fixture.debugElement
@@ -289,6 +292,7 @@ describe('KeyHandlerDirective arrow keys', () => {
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     const fixture = TestBed.createComponent(HostComponent);
     fixture.detectChanges();
     directive = fixture.debugElement
@@ -382,6 +386,7 @@ describe('KeyHandlerDirective delete', () => {
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     const fixture = TestBed.createComponent(HostComponent);
     fixture.detectChanges();
     directive = fixture.debugElement

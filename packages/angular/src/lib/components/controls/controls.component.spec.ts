@@ -12,6 +12,7 @@ import { provideZonelessChangeDetection, ɵSIGNAL } from '@angular/core';
 import { ControlsComponent } from './controls.component';
 import { FlowStore } from '../../services/flow-store.service';
 import { NgFlowService } from '../../services/ng-flow.service';
+import { seedUncontrolled } from '../../testing/flow-test-helpers';
 
 /** Set an input() signal's value directly without a host template. */
 function setSignalInput<T>(instance: unknown, inputName: string, value: T): void {
@@ -33,6 +34,7 @@ describe('ControlsComponent — delete button', () => {
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     service = TestBed.inject(NgFlowService);
   });
 

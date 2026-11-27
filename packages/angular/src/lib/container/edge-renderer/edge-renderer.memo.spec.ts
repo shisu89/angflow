@@ -16,6 +16,7 @@ import { Position, type HandleBounds } from '@angflow/system';
 import { EdgeRendererComponent, computeEdgeGeometryKey } from './edge-renderer.component';
 import { FlowStore } from '../../services/flow-store.service';
 import type { Node, Edge, InternalNode } from '../../types';
+import { seedUncontrolled } from '../../testing/flow-test-helpers';
 
 vi.mock('@angflow/system', { spy: true });
 
@@ -30,6 +31,7 @@ describe('edge renderer memoizes inputs and path per edge', () => {
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     renderer = TestBed.createComponent(EdgeRendererComponent).componentInstance;
   });
 

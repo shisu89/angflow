@@ -4,6 +4,7 @@ import { TestBed, type ComponentFixture } from '@angular/core/testing';
 import { provideZonelessChangeDetection } from '@angular/core';
 import { DragDirective } from './drag.directive';
 import { FlowStore } from '../services/flow-store.service';
+import { seedUncontrolled } from '../testing/flow-test-helpers';
 
 @Component({
   standalone: true,
@@ -43,6 +44,7 @@ describe('DragDirective clicks (#5556)', () => {
     TestBed.resetTestingModule();
     TestBed.configureTestingModule({ imports: [HostComponent], providers: [provideZonelessChangeDetection(), FlowStore] });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     store.setNodes([{ id: 'a', position: { x: 0, y: 0 }, data: {}, measured: { width: 100, height: 40 } }]);
     fixture = TestBed.createComponent(HostComponent);
     document.body.appendChild(fixture.nativeElement);

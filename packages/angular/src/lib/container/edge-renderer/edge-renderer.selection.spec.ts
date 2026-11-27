@@ -12,6 +12,7 @@ import { provideZonelessChangeDetection } from '@angular/core';
 import { EdgeRendererComponent } from './edge-renderer.component';
 import { FlowStore } from '../../services/flow-store.service';
 import type { Edge } from '../../types';
+import { seedUncontrolled } from '../../testing/flow-test-helpers';
 
 function makeEdge(id: string, overrides: Partial<Edge> = {}): Edge {
   return { id, source: 'a', target: 'b', ...overrides };
@@ -28,6 +29,7 @@ describe('EdgeRendererComponent selection guards', () => {
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     const fixture = TestBed.createComponent(EdgeRendererComponent);
     component = fixture.componentInstance;
   });
