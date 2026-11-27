@@ -1,10 +1,13 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { TestBed } from '@angular/core/testing';
-import { provideZonelessChangeDetection } from '@angular/core';
+import type { ComponentFixture } from '@angular/core/testing';
+import { Component, inject, provideZonelessChangeDetection, signal } from '@angular/core';
+import type { EdgeChangeset, NodeChange, NodeChangeset } from '@angflow/system';
+import { NgFlowComponent } from '../container/ng-flow/ng-flow.component';
 import { FlowStore } from './flow-store.service';
 import { NgFlowService } from './ng-flow.service';
 import { FlowHistoryService } from './flow-history.service';
-import type { Node } from '../types';
+import type { Edge, Node } from '../types';
 import { seedUncontrolled, flushed } from '../testing/flow-test-helpers';
 
 function node(id: string, x = 0): Node {
@@ -25,6 +28,21 @@ describe('FlowHistoryService', () => {
     seedUncontrolled(store);
     service = TestBed.inject(NgFlowService);
     history = TestBed.inject(FlowHistoryService);
+  });
+
+  it('canUndo and canRedo flip before the queued restore flushes', async () => {
+    service.setNodes([node('a')]);
+    await flushed();
+    history.transaction(() => service.setNodes([node('a'), node('b')]));
+    await flushed();
+
+    expect(history.undo()).toBe(true);
+    // Synchronously after undo(): flags already flipped, the store has not changed yet.
+    expect(history.canUndo()).toBe(false);
+    expect(history.canRedo()).toBe(true);
+    expect(store.nodes().map((n) => n.id)).toEqual(['a', 'b']);
+    await flushed();
+    expect(store.nodes().map((n) => n.id)).toEqual(['a']);
   });
 
   it('starts with nothing to undo or redo', () => {
@@ -102,5 +120,148 @@ describe('FlowHistoryService', () => {
     await flushed();
     expect(history.undo()).toBe(false);
     await flushed();
+  });
+});
+
+// ── Controlled hosts (E2a-1 §1.8) ───────────────────────────────────────
+
+class FakeResizeObserver {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+
+const threeNodes = (): Node[] => [node('a'), node('b', 100), node('c', 200)];
+
+@Component({
+  selector: 'test-history-controlled-host',
+  standalone: true,
+  imports: [NgFlowComponent],
+  providers: [FlowStore, NgFlowService, FlowHistoryService],
+  template: `<ng-flow
+    [nodes]="nodes()"
+    [edges]="edges()"
+    (nodesChange)="onNodesChange($event)"
+    (edgesChange)="onEdgesChange($event)"
+  />`,
+})
+class ControlledHistoryHost {
+  readonly history = inject(FlowHistoryService);
+  readonly service = inject(NgFlowService);
+  readonly store = inject(FlowStore);
+  readonly nodes = signal<Node[]>(threeNodes());
+  readonly edges = signal<Edge[]>([]);
+  apply = true;
+  readonly nodeChangesets: NodeChange<Node>[][] = [];
+
+  onNodesChange(changes: NodeChangeset<Node>): void {
+    this.nodeChangesets.push(changes.toArray());
+    if (this.apply) this.nodes.set(changes.applyTo(this.nodes()));
+  }
+  onEdgesChange(changes: EdgeChangeset<Edge>): void {
+    if (this.apply) this.edges.set(changes.applyTo(this.edges()));
+  }
+}
+
+@Component({
+  selector: 'test-history-uncontrolled-host',
+  standalone: true,
+  imports: [NgFlowComponent],
+  providers: [FlowStore, NgFlowService, FlowHistoryService],
+  template: `<ng-flow [defaultNodes]="initial" />`,
+})
+class UncontrolledHistoryHost {
+  readonly history = inject(FlowHistoryService);
+  readonly service = inject(NgFlowService);
+  readonly store = inject(FlowStore);
+  readonly initial = threeNodes();
+}
+
+async function mount<T>(host: new () => T): Promise<ComponentFixture<T>> {
+  TestBed.resetTestingModule();
+  TestBed.configureTestingModule({ imports: [host], providers: [provideZonelessChangeDetection()] });
+  const fixture = TestBed.createComponent(host);
+  fixture.autoDetectChanges();
+  await fixture.whenStable();
+  return fixture;
+}
+
+const moveB = (n: Node): Node => (n.id === 'b' ? { ...n, position: { x: 500, y: 50 } } : n);
+
+describe('FlowHistoryService in a controlled host', () => {
+  beforeEach(() => vi.stubGlobal('ResizeObserver', FakeResizeObserver));
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('undo in a host that applies restores the host array (it was silently reverted before)', async () => {
+    const fixture = await mount(ControlledHistoryHost);
+    const host = fixture.componentInstance;
+
+    host.history.transaction(() => host.service.setNodes((ns) => ns.map(moveB)));
+    await host.service.whenSettled();
+    expect(host.nodes().find((n) => n.id === 'b')!.position).toEqual({ x: 500, y: 50 });
+
+    expect(host.history.undo()).toBe(true);
+    await host.service.whenSettled();
+    expect(host.nodes().find((n) => n.id === 'b')!.position).toEqual({ x: 100, y: 0 });
+    expect(host.nodes().map((n) => n.id)).toEqual(['a', 'b', 'c']);
+
+    expect(host.history.redo()).toBe(true);
+    await host.service.whenSettled();
+    expect(host.nodes().find((n) => n.id === 'b')!.position).toEqual({ x: 500, y: 50 });
+  });
+
+  it('undoing a one-node move of three emits exactly one replace change', async () => {
+    const fixture = await mount(ControlledHistoryHost);
+    const host = fixture.componentInstance;
+
+    host.history.transaction(() => host.service.setNodes((ns) => ns.map(moveB)));
+    await host.service.whenSettled();
+    host.nodeChangesets.length = 0;
+
+    host.history.undo();
+    await host.service.whenSettled();
+    expect(host.nodeChangesets).toHaveLength(1);
+    expect(host.nodeChangesets[0]).toHaveLength(1);
+    expect(host.nodeChangesets[0][0]).toMatchObject({ type: 'replace', id: 'b' });
+  });
+
+  it('undoing a one-node move of three emits exactly one replace change in an uncontrolled flow too', async () => {
+    const fixture = await mount(UncontrolledHistoryHost);
+    const host = fixture.componentInstance;
+    const store = host.store;
+    const changes: NodeChange<Node>[][] = [];
+    store.nodesChangeMiddleware.set('spy', (cs) => {
+      changes.push(cs);
+      return cs;
+    });
+
+    host.history.transaction(() => host.service.setNodes((ns) => ns.map(moveB)));
+    await host.service.whenSettled();
+    changes.length = 0;
+
+    host.history.undo();
+    await host.service.whenSettled();
+    expect(store.nodes().find((n) => n.id === 'b')!.position).toEqual({ x: 100, y: 0 });
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toHaveLength(1);
+    expect(changes[0][0]).toMatchObject({ type: 'replace', id: 'b' });
+  });
+
+  it('undo in a frozen host (changes not applied) emits and changes nothing visible', async () => {
+    const fixture = await mount(ControlledHistoryHost);
+    const host = fixture.componentInstance;
+
+    host.history.transaction(() => host.service.setNodes((ns) => ns.map(moveB)));
+    await host.service.whenSettled();
+    const before = host.nodes();
+    host.apply = false;
+    host.nodeChangesets.length = 0;
+
+    expect(host.history.undo()).toBe(true);
+    await host.service.whenSettled();
+    expect(host.nodeChangesets).toHaveLength(1);
+    expect(host.nodeChangesets[0]).toHaveLength(1);
+    expect(host.nodes()).toBe(before);
+    expect(host.store.nodes().find((n) => n.id === 'b')!.position).toEqual({ x: 500, y: 50 });
   });
 });

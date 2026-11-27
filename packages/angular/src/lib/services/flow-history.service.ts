@@ -44,12 +44,12 @@ export class FlowHistoryService<NodeType extends Node = Node, EdgeType extends E
   readonly canRedo = this._canRedo.asReadonly();
 
   private snapshot(): HistorySnapshot<NodeType, EdgeType> {
-    // Shallow-clone each element so later in-place mutations (e.g. the drag
-    // fast-path writing node.position) can't corrupt a captured checkpoint.
-    return {
-      nodes: this.store.nodes().map((n) => ({ ...n })),
-      edges: this.store.edges().map((e) => ({ ...e })),
-    };
+    // Flush queued writes first so the checkpoint includes them, then keep the raw store arrays
+    // (no clone): the store never mutates user nodes in place, and untouched items keep their
+    // identity, so a restore diffs (and emits) only what changed.
+    this.service.flushQueues();
+    const { nodes, edges } = this.service.getStoreGraph();
+    return { nodes, edges };
   }
 
   private syncFlags(): void {
@@ -58,8 +58,8 @@ export class FlowHistoryService<NodeType extends Node = Node, EdgeType extends E
   }
 
   private restore(snap: HistorySnapshot<NodeType, EdgeType>): void {
-    this.service.setNodes(snap.nodes.map((n) => ({ ...n })));
-    this.service.setEdges(snap.edges.map((e) => ({ ...e })));
+    this.service.setNodes(snap.nodes);
+    this.service.setEdges(snap.edges);
   }
 
   /**
@@ -80,7 +80,14 @@ export class FlowHistoryService<NodeType extends Node = Node, EdgeType extends E
     fn();
   }
 
-  /** Undo the last committed change. Returns true if something was undone. */
+  /**
+   * Undo the last committed change. Returns true if something was undone.
+   *
+   * Applied asynchronously: the restore is queued and lands on the next microtask, while
+   * `canUndo` / `canRedo` flip immediately. In a controlled flow the restore is emitted as
+   * `(nodesChange)` / `(edgesChange)` changes that the host must apply, like any other change;
+   * a host that doesn't apply them is frozen and the undo has no visible effect.
+   */
   undo(): boolean {
     const previous = this.past.pop();
     if (!previous) return false;
@@ -90,7 +97,7 @@ export class FlowHistoryService<NodeType extends Node = Node, EdgeType extends E
     return true;
   }
 
-  /** Redo the last undone change. Returns true if something was redone. */
+  /** Redo the last undone change. Returns true if something was redone. Applied asynchronously, like {@link undo}. */
   redo(): boolean {
     const next = this.future.pop();
     if (!next) return false;
