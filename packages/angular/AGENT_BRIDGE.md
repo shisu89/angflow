@@ -69,6 +69,29 @@ After this, the browser devtools console can do `await angflow.callTool('add_nod
 
 **Re-registration.** `register(id, service)` is idempotent for the same service instance — calling it twice with the same `(id, service)` is a no-op (no extra `flow.registered` event, history preserved). Calling it with a different `NgFlowService` under the same id tears down the previous watcher, drops the previous history stack (since those snapshots refer to a different graph), and emits `flow.registered` again.
 
+## Controlled vs uncontrolled hosts
+
+Every mutating tool writes through `NgFlowService`, so it follows the flow's mode, as React Flow's `useReactFlow` does:
+
+- **Uncontrolled** (`[defaultNodes]` / `[defaultEdges]` bound; `[defaultNodes]="[]"` for an initially empty flow): angflow applies the changes itself. Bridge writes land with no host code.
+- **Controlled** (`[nodes]` / `[edges]` bound): angflow only emits. The host must apply every changeset and re-bind, or the bridge's writes don't land:
+
+  ```ts
+  onNodesChange(changes: NodeChangeset) { this.nodes = changes.applyTo(this.nodes); }
+  onEdgesChange(changes: EdgeChangeset) { this.edges = changes.applyTo(this.edges); }
+  ```
+
+**Draft, commit once, settle.** A draft-based tool (`add_*`, `update_*`, `set_nodes`, `set_edges`, `group_nodes`, `set_node_group`, `set_group_collapsed`, `apply_changes`, `undo`, `redo`) first lands any queued `NgFlowService` writes, then copies the graph into a draft. The copy is array-level only, so untouched elements keep their identity. Id checks, the delete cascade and the return values all come from the draft. The tool then commits once: one `setNodes(draft.nodes)` and one `setEdges(draft.edges)`, each skipped when that side is untouched. The queue diffs the commit into `add` / `replace` / `remove` changes for exactly the elements the tool changed. Last, the tool **settles**. It flushes the queue, then waits for the attached `<ng-flow>` to render, so a controlled host's re-bind has reached the store. With no `<ng-flow>` mounted it waits one microtask instead, and it also resolves if the flow is destroyed first, so a call can't hang. The service-path tools are `delete_elements` and `dissolve_group` (they need `onBeforeDelete` and the delete callbacks), `layout_nodes` (it may tween) and the top-level selection tools (they emit `select` changes). Each calls `NgFlowService`, then settles the same way.
+
+**The `applied` field.** After settling, the tool checks the store against what it wrote. A draft-based tool checks every id it touched: a removed id must be absent, and an added or replaced id must be present with each of its keys `Object.is`-equal (except `measured`), which also holds for the shallow clones a controlled host stores. The service-path tools check their expected outcome instead: the deleted ids are gone (`delete_elements`), the group is gone and its members remain (`dissolve_group`, only when it dissolved one with members), the laid-out nodes moved (`layout_nodes`), or the selection matches (selection tools). When the check fails (the host ignored or vetoed the changes), the call still succeeds, and:
+
+- the result gains `applied: false`. An object result gets the key on a shallow copy (`{ ...node, applied: false }`, `{ results, applied: false }`). An array result (`add_nodes`, `add_edges`) becomes `{ items: [...], applied: false }`. A `null` / `undefined` result (`set_nodes`, `set_edges`, `deselect_all`) becomes `{ applied: false }`;
+- `onError` receives `Error('[angflow] <tool>: the host did not apply the changes (controlled flow without (nodesChange)/(edgesChange) applyTo?)')` with `ctx: { kind: 'dispatch', method: '<tool>' }`, once per call.
+
+`applied` is present only when it's `false`. A call is still recorded in history and the op-log when its commit wasn't applied. In dev mode, a controlled `<ng-flow>` whose host never applies a position or select changeset also reports `'ng-controlled-frozen'` through its `(error)` output.
+
+**Labels.** Agent payloads carry string edge labels only. A non-string label (for example a `TemplateRef`) is sent as `null` in `flow.state`, `get_state`, `get_edges`, `get_edge`, `get_connected_edges` and every edge result. The store keeps the original label.
+
 ## Transport trust model
 
 The bridge authorizes **writes**, not **reads**. `canMutate` gates graph mutations and the template-registry tools; all read tools (`get_state`, `get_nodes`, `get_edges`, `get_summary`, `get_node`, `watch`/`flow.state` subscriptions, …) are intentionally ungated. Whoever can reach a transport can read the full graph — including all `node.data` / `edge.data` payloads. Treat a transport as granting read access to the entire flow:
@@ -83,7 +106,7 @@ Prompt-injection note: tool results and any external content are surfaced to the
 
 Every tool takes an optional `flowId` (omit when only one flow is registered; required otherwise). All payloads use the `Node` / `Edge` types from `@angflow/angular`.
 
-**Payload validation.** `add_nodes`, `set_nodes`, and the `add_node` / `add_nodes` ops inside `apply_changes` require each node to have a non-empty string `id` and a `position: { x: number, y: number }`. The standalone `add_node` tool requires only `position` — its `id` is optional and minted (and returned) when omitted (batch minting is not available inside `apply_changes`). The edge variants require non-empty string `id`, `source`, and `target`. Malformed payloads fail with `-32602` *before* reaching `NgFlowService`. Additionally, `style` (when present) must be a plain object whose values are strings or numbers, and neither the values **nor the property names** may contain `url(`, `expression(`, a `\` escape (which would defeat the substring match via CSS unicode-escapes like `\75 rl(`), or (for keys) `:` / `;` (CSS-redressing / remote-fetch guard); `className` (when present) must be a string — violations fail with `-32602`. This guard runs on **every style-setting path**: `add_*`, `set_*`, the `update_node` / `update_edge` patches, and the corresponding `apply_changes` update ops. Inside `apply_changes`, the same violations surface as the batch's `-32603` rollback error with `data.failedIndex`. Bulk array parameters (`add_nodes`, `add_edges`, `set_nodes`, `set_edges`, and `apply_changes`' `ops`) are capped at 5000 elements per call; larger payloads fail with `-32602` before any mutation. `apply_changes` additionally caps the **aggregate** element count across all its ops (sum of `add_node`/`add_edge`/`add_nodes`/`add_edges`) at 5000, rejecting the whole batch upfront with `-32602` — this prevents a multiplicative payload (many `add_nodes` ops) from bypassing the per-op cap. Id-array parameters (`delete_elements` nodeIds/edgeIds, `select_nodes` nodeIds, `select_edges` edgeIds, `get_connected_edges` nodeIds, `layout_nodes` nodeIds) are similarly capped at 5000 elements.
+**Payload validation.** `add_nodes`, `set_nodes`, and the `add_node` / `add_nodes` ops inside `apply_changes` require each node to have a non-empty string `id` and a `position: { x: number, y: number }`. The standalone `add_node` tool requires only `position` — its `id` is optional and minted (and returned) when omitted (batch minting is not available inside `apply_changes`). The edge variants require non-empty string `id`, `source`, and `target`. Malformed payloads fail with `-32602` *before* reaching `NgFlowService`. Additionally, `style` (when present) must be a plain object whose values are strings or numbers, and neither the values **nor the property names** may contain `url(`, `expression(`, a `\` escape (which would defeat the substring match via CSS unicode-escapes like `\75 rl(`), or (for keys) `:` / `;` (CSS-redressing / remote-fetch guard); `className` (when present) must be a string — violations fail with `-32602`. This guard runs on **every style-setting path**: `add_*`, `set_*`, the `update_node` / `update_edge` patches, and the corresponding `apply_changes` update ops. Inside `apply_changes`, the same violations fail the batch with `-32603` and `data.failedIndex`, and nothing is committed. Bulk array parameters (`add_nodes`, `add_edges`, `set_nodes`, `set_edges`, and `apply_changes`' `ops`) are capped at 5000 elements per call; larger payloads fail with `-32602` before any mutation. `apply_changes` additionally caps the **aggregate** element count across all its ops (sum of `add_node`/`add_edge`/`add_nodes`/`add_edges`) at 5000, rejecting the whole batch upfront with `-32602` — this prevents a multiplicative payload (many `add_nodes` ops) from bypassing the per-op cap. Id-array parameters (`delete_elements` nodeIds/edgeIds, `select_nodes` nodeIds, `select_edges` edgeIds, `get_connected_edges` nodeIds, `layout_nodes` nodeIds) are similarly capped at 5000 elements.
 
 ### Discovery / read
 
@@ -140,7 +163,7 @@ Every tool takes an optional `flowId` (omit when only one flow is registered; re
 | `add_nodes` | `nodes: Node[]` | Bulk version of `add_node`; returns `Node[]`. An existing id, or a duplicate id within the batch, fails with `-32602` |
 | `add_edge` | `edge: { id, source, target, sourceHandle?, targetHandle?, type?, animated?, label?, data? }` | Use this to **link nodes**; returns the created `Edge`. An id that already exists in the flow fails with `-32602` |
 | `add_edges` | `edges: Edge[]` | Bulk version of `add_edge`; returns `Edge[]`. An existing id, or a duplicate id within the batch, fails with `-32602` |
-| `update_node` | `id: string`, `patch: Partial<Node>` | Shallow merge. Move with `patch.position`; returns updated `Node` |
+| `update_node` | `id: string`, `patch: Partial<Node>` | Shallow merge. Move with `patch.position`; returns updated `Node` (`null` for an unknown id, which writes nothing) |
 | `update_node_data` | `id: string`, `dataPatch: Record<string, unknown>` | Shallow-merges only the `data` property; returns updated `Node` |
 | `update_edge` | `id: string`, `patch: Partial<Edge>` | Shallow merge; returns updated `Edge` |
 | `update_edge_data` | `id: string`, `dataPatch: Record<string, unknown>` | Shallow-merges only the `data` property; returns updated `Edge` |
@@ -171,6 +194,8 @@ Every tool takes an optional `flowId` (omit when only one flow is registered; re
 | `select_edges` | `edgeIds: string[]`, `additive?: boolean` (default `false`) | `{ selectedEdgeIds: string[] }` |
 | `deselect_all` | — | `null` |
 
+These emit `select` changes through `NgFlowService.setSelection`, then settle; the returned ids are read after settling, so a controlled host's re-bind is included.
+
 ### Viewport / camera
 
 | Tool | Params | Notes |
@@ -187,13 +212,13 @@ No viewport tool can hang any more: an interrupted animation settles its call.
 
 The library's per-side padding object (`{ top, right, bottom, left, x, y }`) is not accepted by the tools (`-32602`), which keeps the schema simple for LLM providers.
 
-**Fit result** (`fit_view`, `fit_bounds`, and `layout_nodes`' `fit`) — `{ zoom: number; clamped: boolean; ended: boolean }`, computed by the bridge, not a library type. `zoom` and `clamped` are this call's target, measured before the animation starts, so an interrupted fit or a graph change mid-animation still reports the target. `zoom` is JSON `null` when the fit is a no-op: nothing to fit, or the canvas isn't initialized (no panZoom). `clamped` means the min-zoom floor limited the fit (content larger than the viewport can show), a signal to split into regions or use `set_center`; clamping at `maxZoom` is not flagged. `ended` is `false` when a user gesture or another viewport call interrupted the animation, and when pan/zoom isn't initialized. Overlapping fits of the same kind share `ended` (the last one's), but each reports its own target `zoom`/`clamped`. `fit_view` and `layout_nodes`' fit go through the queued `fitView` (it waits until the nodes are measured, so it can take a frame longer). When there is nothing to fit or no panZoom, the bridge skips the queued call and returns the no-op result (`zoom: null`, `clamped: false`, `ended: false`) instead of waiting.
+**Fit result** (`fit_view`, `fit_bounds`, and `layout_nodes`' `fit`) — `{ zoom: number; clamped: boolean; ended: boolean }`, computed by the bridge, not a library type. `zoom` and `clamped` are this call's target, measured before the animation starts, so an interrupted fit or a graph change mid-animation still reports the target. `zoom` is JSON `null` when the fit is a no-op: nothing to fit, or the canvas isn't initialized (no panZoom). `clamped` means the min-zoom floor limited the fit (content larger than the viewport can show), a signal to split into regions or use `set_center`; clamping at `maxZoom` is not flagged. `ended` is `false` when a user gesture or another viewport call interrupted the animation, and when pan/zoom isn't initialized. Overlapping fits of the same kind share `ended` (the last one's), but each reports its own target `zoom`/`clamped`. `fit_view` and `layout_nodes`' fit go through the queued `fitView` (it waits until the nodes are measured, so it can take a frame longer). When there is nothing to fit (an empty flow, or `nodeIds` that match nothing) or no panZoom (no `<ng-flow>` mounted, or a detached one), the bridge skips the queued call and returns the no-op result (`zoom: null`, `clamped: false`, `ended: false`) instead of waiting, since a queued `fitView` would wait forever there. `layout_nodes` fits only after it has settled, so the fit measures the positions the host applied.
 
 ### Transactional batch
 
 | Tool | Params | Returns |
 |---|---|---|
-| `apply_changes` | `ops: Op[]` | `{ results: Array<{ ok: true; value: unknown }> }` |
+| `apply_changes` | `ops: Op[]` | `{ results: Array<{ ok: true; value: unknown }> }` (plus `applied: false` when the host didn't apply the commit) |
 
 See the **Transactional batch** section below for semantics and the full op-kind list.
 
@@ -224,10 +249,10 @@ Subscribers (`angflow.subscribe(h)`) receive:
 
 - `flow.registered` — `{ flowId }`
 - `flow.unregistered` — `{ flowId }`
-- `flow.history` — `{ flowId, canUndo, canRedo, pastDepth, futureDepth, source?: string }`. Emitted **synchronously inside `dispatch`** immediately after a history-capturing mutation completes (or after `undo`/`redo`/`clear_history`). `source` is the origin string passed by the caller (e.g. `"agent:claude"`) — present only when a source was supplied for a bridge-initiated mutation (absent for undo/redo/clear_history and unsourced calls).
+- `flow.history` — `{ flowId, canUndo, canRedo, pastDepth, futureDepth, source?: string }`. Emitted inside `dispatch` once a history-capturing mutation has committed and settled (`undo` / `redo` emit it after settling too; `clear_history` emits it at once), just before the call's response. `source` is the origin string passed by the caller (e.g. `"agent:claude"`) — present only when a source was supplied for a bridge-initiated mutation (absent for undo/redo/clear_history and unsourced calls).
 - `flow.state` — `{ flowId, nodes, edges, viewport, selection: { nodeIds, edgeIds } }`. Coalesced per microtask; duplicates suppressed via a cheap signature. Emitted in the **next microtask** via the `watchFlow` effect. While any node is mid-drag (`dragging: true`), emissions are additionally throttled to at most one per 100ms, with a trailing emission that guarantees the latest drag state is always delivered; drag end emits promptly.
 
-**Ordering note:** When a mutating tool fires, consumers receive `flow.history` first (synchronously), then `flow.state` (next microtask). This ordering is reliable — useful when a consumer wants to update UI affordances before rendering the new graph state. During an active node drag, the throttle may delay flow.state past the next microtask (up to ~100ms); the synchronous flow.history ordering is unaffected.
+**Ordering note:** `flow.state` comes from the store's signals, and `flow.history` comes after the tool settles, so the order depends on whether an `<ng-flow>` is mounted. With an attached flow, settling waits for a render. The render runs the `watchFlow` effect, whose `flow.state` microtask runs before the tool resumes, so consumers receive **`flow.state` first, then `flow.history`**, then the response. With no `<ng-flow>` mounted (a bare store), settling is one microtask and the effect runs later, so `flow.history` comes first. Don't rely on either order. Treat `flow.history` as "the history affordances changed" and `flow.state` as the latest graph. During an active node drag, the throttle may delay `flow.state` by up to ~100ms.
 
 ## Transactional batch
 
@@ -262,18 +287,18 @@ await angflow.callTool('apply_changes', {
 
 **`set_nodes` and `set_edges` are NOT valid ops inside `apply_changes`.** Use the incremental ops instead.
 
-**`delete_elements` inside `apply_changes` skips the `onBeforeDelete` hook.** The op selects elements exactly like the standalone tool (descendants, connected edges, `deletable: false` skipped) and returns the actually-deleted `{ deletedNodeIds, deletedEdgeIds }`. It writes via `setNodes`/`setEdges`, so it does NOT fire `(nodesDelete)` / `(edgesDelete)` / `(delete)` (unlike the standalone tool), and it skips the `onBeforeDelete` hook, which the standalone `delete_elements` tool awaits if the host has registered one. The batch rolls back by snapshot on failure, and the host hook can't take part in that. If your app relies on `onBeforeDelete` to gate deletions, call the standalone `delete_elements` tool instead. The bridge emits a one-time `console.warn` the first time this combination occurs (`apply_changes` containing `delete_elements` while the host has `onBeforeDelete` set), so the silent veto-loss is discoverable.
+**`delete_elements` inside `apply_changes` skips the `onBeforeDelete` hook.** The op selects elements exactly like the standalone tool (descendants, connected edges, `deletable: false` skipped) and returns the actually-deleted `{ deletedNodeIds, deletedEdgeIds }`. It runs `getElementsToRemove` on the batch's draft and its removals reach the host only in the batch's single commit (as `remove` changes), so it does NOT fire `(nodesDelete)` / `(edgesDelete)` / `(delete)` (unlike the standalone tool), and it skips the `onBeforeDelete` hook, which the standalone `delete_elements` tool awaits if the host has registered one. A failing batch discards its draft, and the host hook can't take part in that. If your app relies on `onBeforeDelete` to gate deletions, call the standalone `delete_elements` tool instead. The bridge emits a one-time `console.warn` the first time this combination occurs (`apply_changes` containing `delete_elements` while the host has `onBeforeDelete` set), so the silent veto-loss is discoverable.
 
-**Snapshot-rollback semantics:**
+**Draft semantics:**
 
-1. Before any op executes, `apply_changes` captures a snapshot of `{ nodes, edges }` (viewport is intentionally excluded). Each node and edge is shallow-cloned so concurrent in-place mutations cannot corrupt the snapshot.
-2. Consecutive ops run synchronously. Each op's write goes through the `NgFlowService` queue and is flushed as the op runs, so later ops see it. A `delete_elements` op awaits its element selection (microtasks only), then applies its removals the same way. A batch without a `delete_elements` op is applied entirely synchronously. No render, user event or `flow.state` emission happens between ops either way.
-3. If any op throws, the snapshot is restored via `setNodes`/`setEdges`, flushed at once, so the restore is emitted like any `setNodes` / `setEdges` (an `add` / `replace` / `remove` diff in `(nodesChange)`, and in `(edgesChange)` when the edges are controlled). Because the rolled-back state is byte-for-byte identical to the pre-call state, the `flow.state` dedup will normally suppress the emission — consumers should treat the JSON-RPC error response (`-32603` with `failedIndex`) as the signal that the batch was rolled back, not absence of a state event.
-4. On success, a single coalesced `flow.state` event is emitted after all ops complete.
+1. Before the first op, `apply_changes` lands any queued `NgFlowService` writes and takes a draft of `{ nodes, edges }` (the viewport is not part of it).
+2. The ops run in order on that draft, so later ops see earlier ones: an id added earlier exists, one deleted earlier is free again, and a delete op cascades over the draft (including a `parentId` set by an earlier op). A `delete_elements` op awaits its element selection (microtasks only). Nothing is written to the flow while the ops run, so no render, user event or `flow.state` emission happens between ops.
+3. If any op throws, the draft is discarded. Nothing is committed: no `(nodesChange)` / `(edgesChange)`, no `flow.state`, no history entry, and the store arrays are untouched. The JSON-RPC error (`-32603` with `failedIndex`) is the only signal.
+4. On success the draft is committed once (one node changeset and one edge changeset, each only when that side changed), the tool settles, and a single coalesced `flow.state` follows. Select ops inside the batch set `selected` on the draft, so the host sees them as `replace` changes, not `select` changes.
 
-**Concurrency:** A batch containing `delete_elements` has a microtask boundary at each delete op. Any other call started in the same tick without awaiting the `apply_changes` call can run at that boundary, and if the batch later rolls back, the snapshot restore undoes that call's changes too. That covers every in-process caller: `bridge.callTool(...)`, and page code calling `window.angflow.callTool(...)` through `WindowTransport` (for example several calls in one `Promise.all`), since `WindowTransport` hands each call straight to the bridge. Await `apply_changes` before making another such call. `WebSocketTransport` text frames normally can't interleave this way: each arrives in its own `message` event (a macrotask), and a batch's delete boundaries are only microtasks. That holds only without an async `AGENT_CAN_MUTATE` gate (dispatch awaits `canMutate` before the handler, so a gate resolving several requests together can interleave at a delete boundary) and only for text frames (binary frames go through `await Blob.text()` and can interleave).
+**Concurrency:** A batch containing `delete_elements` yields at each delete op (microtasks only), and the commit then settles (a render when a `<ng-flow>` is mounted). Another call started in the same tick without awaiting `apply_changes` can run at those points. The batch doesn't see that call's writes, because its draft was taken first. The batch's single commit replaces the graph with its draft, so it **overwrites** that call's changes (last writer wins), not rolls them back. In a controlled flow, the commit is diffed against the store when it flushes: changes from that call which the host hasn't re-bound by then aren't in the diff, so they still land. That covers every in-process caller: `bridge.callTool(...)`, and page code calling `window.angflow.callTool(...)` through `WindowTransport` (for example several calls in one `Promise.all`), since `WindowTransport` hands each call straight to the bridge. Await `apply_changes` before making another such call. `WebSocketTransport` text frames normally can't interleave this way: each arrives in its own `message` event (a macrotask), and a batch's delete boundaries are only microtasks. That holds only without an async `AGENT_CAN_MUTATE` gate (dispatch awaits `canMutate` before the handler, so a gate resolving several requests together can interleave at a delete boundary) and only for text frames (binary frames go through `await Blob.text()` and can interleave). The settle after the commit is a render, which a macrotask can precede. A frame dispatched there sees the committed batch.
 
-**History:** A successful `apply_changes` that includes at least one non-selection op (i.e., at least one op that is not `select_nodes`, `select_edges`, or `deselect_all`) creates exactly one undo entry. A batch that is entirely selection ops creates no undo entry. A rolled-back `apply_changes` creates no undo entry.
+**History:** A successful `apply_changes` that includes at least one non-selection op (i.e., at least one op that is not `select_nodes`, `select_edges`, or `deselect_all`) creates exactly one undo entry. A batch that is entirely selection ops creates no undo entry. A failed `apply_changes` creates no undo entry.
 
 **Error shape on failure:**
 
@@ -393,12 +418,14 @@ Tools that **do not** capture a history entry:
 - Read / geometry / coordinate tools (all read-only by definition)
 - Node/edge type discovery and template management (`list_node_types`, `list_edge_types`, `register_node_template`, `unregister_node_template`, `list_node_templates`) — templates are rendering config, not graph state
 - `apply_changes` when all ops are selection-only
-- A rolled-back `apply_changes`
+- A failed `apply_changes` (nothing was committed)
 - `layout_nodes` when the layout function throws or returns no valid positions
 
 ### Bridge-only scope — known limitation
 
 History tracks only **bridge-initiated mutations**. User-driven changes — drag, connect, resize via the UI; `(nodesChange)` / `(edgesChange)` outputs applied by the parent component — are **not** tracked. Calling `undo` after a user-driven change will restore to the last bridge snapshot and may overwrite those changes. If you need full undo/redo across UI interactions, implement it in the host application.
+
+Snapshots are the store's own arrays, taken before the mutation, not copies. `undo` / `redo` commit the snapshot like any draft, through `setNodes` / `setEdges`. The diff contains only the elements that differ from the current graph (one changed node gives one `replace`), and a controlled host must apply it like any other change (`applied: false` otherwise).
 
 ### Configuration
 
@@ -421,7 +448,7 @@ When history is disabled, `undo` and `redo` return `{ undone/redone: 0, canUndo:
 
 Shape: `{ flowId: string, canUndo: boolean, canRedo: boolean, pastDepth: number, futureDepth: number, source?: string }`
 
-Emitted synchronously after every mutating tool call (before `flow.state`), and after `undo`, `redo`, and `clear_history`. Useful for updating UI affordances in real time. `source` (the caller-supplied origin) is included only when supplied for a bridge-initiated mutation. See **Provenance** for details.
+Emitted after every history-capturing tool call has committed and settled, and after `undo`, `redo`, and `clear_history` (see the ordering note under **Events** for its order relative to `flow.state`). Useful for updating UI affordances in real time. `source` (the caller-supplied origin) is included only when supplied for a bridge-initiated mutation. See **Provenance** for details.
 
 ## Provenance
 
@@ -509,11 +536,11 @@ cursor = next;
 | `-32000` | Flow not found (bad/missing `flowId`) |
 | `-32603` | Internal error from the underlying `NgFlowService` call |
 
-**Note:** `apply_changes` rollback errors use code `-32603` and carry `data: { failedIndex }` in the error object indicating which op caused the failure.
+**Note:** `apply_changes` failures use code `-32603` and carry `data: { failedIndex }` in the error object indicating which op caused the failure; nothing is committed.
 
-**Duplicate ids:** `add_node`, `add_nodes`, `add_edge` and `add_edges` reject an id that already exists in the flow (and, for the bulk tools, a repeated id within one call) with `-32602` before any mutation. Changesets ignore an `'add'` for an existing id, so without the check the call would look like a successful create. The same ops inside `apply_changes` fail the batch with `-32603` and roll back, and an earlier op's add in the same batch counts as existing. Use `update_node` / `update_edge` / `set_nodes` / `set_edges` to change existing elements.
+**Duplicate ids:** `add_node`, `add_nodes`, `add_edge` and `add_edges` reject an id that already exists in the flow (and, for the bulk tools, a repeated id within one call) with `-32602` before any mutation. Changesets ignore an `'add'` for an existing id, so without the check the call would look like a successful create. The checks run against the call's draft. The same ops inside `apply_changes` fail the batch with `-32603` (nothing is committed). An earlier op's add in the same batch counts as existing, and an id deleted by an earlier op is free again. Use `update_node` / `update_edge` / `set_nodes` / `set_edges` to change existing elements.
 
-**Bulk caps:** array params above 5000 elements return `-32602` at the top level; an oversized nested `add_nodes`/`add_edges` op inside `apply_changes` rolls the batch back and returns `-32603` with `data: { failedIndex }`.
+**Bulk caps:** array params above 5000 elements return `-32602` at the top level; an oversized nested `add_nodes`/`add_edges` op inside `apply_changes` fails the batch (nothing is committed) and returns `-32603` with `data: { failedIndex }`.
 
 **`layout_nodes` without a configured layout function** returns `-32601` with the message `"layout_nodes unavailable: no layout function configured. Pass \`layout\` to provideAgentBridge (e.g. dagreLayout from @angflow/angular/layout)."`. This is `-32601` (not `-32602`) because the issue is a missing capability on the deployment side, not a malformed request.
 
@@ -615,7 +642,7 @@ access as your canvas.
 
 1. Add a schema entry in `src/lib/agent/tool-schemas.ts`.
 2. Register a handler in `installHandlers()` inside `src/lib/agent/agent-bridge.service.ts`.
-3. The handler receives `(flow: NgFlowService, params)` — call into the existing service API; do not reach into the store directly.
+3. The handler receives `(flow: NgFlowService, params)` — call into the existing service API; do not reach into the store directly. A tool that writes nodes or edges takes a draft (`this.draftOf(flow)`), runs its checks and edits on the `GraphDraft`, and returns `this.commit(flow, draft, '<tool>', result)`, which commits once, settles and adds `applied: false` when needed. A tool that must stay on a service method (hooks, tweens) awaits `flow.whenSettled()` and passes its own expected-outcome check to `this.settledResult(...)`.
 4. If the new behavior should appear in `flow.state` events, make sure the underlying mutation writes to one of the signals already watched (`nodes`, `edges`, `viewport`, `selectedNodes`, `selectedEdges`); if not, extend the watcher in `watchFlow()`.
 5. If the tool mutates `nodes` or `edges`, add it to the `MUTATING_TOOLS` set at the top of `agent-bridge.service.ts` so history capture fires automatically.
 6. If the tool's history capture is conditional (like `layout_nodes`, which only captures when ≥1 position was applied), handle it in `dispatch()` instead of `MUTATING_TOOLS`.

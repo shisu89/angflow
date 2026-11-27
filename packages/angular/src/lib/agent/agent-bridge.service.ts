@@ -11,10 +11,10 @@ import {
   signal,
 } from '@angular/core';
 
-import { getElementsToRemove } from '@angflow/system';
 import type { NgFlowService } from '../services/ng-flow.service';
 import type { Node, Edge } from '../types';
 import type { AgentLayoutFn, NodeTemplateSpec } from '../types/node-template';
+import { GraphDraft, isDraftApplied } from './graph-draft';
 import { AgentHistory } from './history';
 import type { AgentHistoryOptions } from './history';
 import { OpLog } from './op-log';
@@ -180,6 +180,51 @@ export class AngflowAgentBridge {
   }
 
   /**
+   * A draft of the flow's graph for one tool call. Queued writes land first, so
+   * the draft (and the single commit that replaces the store arrays) starts from
+   * them rather than folding over them.
+   */
+  private draftOf(flow: NgFlowService): GraphDraft {
+    flow.flushQueues();
+    return new GraphDraft(flow.getStoreGraph());
+  }
+
+  /**
+   * Commit a draft once (`setNodes` / `setEdges`, skipped for an untouched side),
+   * settle, and report whether the store now holds the draft. An untouched draft
+   * commits nothing and counts as applied.
+   */
+  private async commitDraft(flow: NgFlowService, draft: GraphDraft): Promise<boolean> {
+    const nodesTouched = draft.touched.nodes.size > 0;
+    const edgesTouched = draft.touched.edges.size > 0;
+    if (!nodesTouched && !edgesTouched) return true;
+    if (nodesTouched) flow.setNodes(draft.nodes);
+    if (edgesTouched) flow.setEdges(draft.edges);
+    await flow.whenSettled();
+    return isDraftApplied(flow.getStoreGraph(), draft);
+  }
+
+  /** Commit a draft-based tool's draft, then return its result, marked `applied: false` when the host didn't apply. */
+  private async commit(flow: NgFlowService, draft: GraphDraft, method: string, result: unknown): Promise<unknown> {
+    return this.settledResult(method, result, await this.commitDraft(flow, draft));
+  }
+
+  /**
+   * `result` unchanged when `applied`; otherwise reported through `onError`
+   * (`kind: 'dispatch'`) and returned with `applied: false` (see {@link withAppliedFalse}).
+   */
+  private settledResult(method: string, result: unknown, applied: boolean): unknown {
+    if (applied) return result;
+    this.reportError(
+      new Error(
+        `[angflow] ${method}: the host did not apply the changes (controlled flow without (nodesChange)/(edgesChange) applyTo?)`,
+      ),
+      { kind: 'dispatch', method },
+    );
+    return withAppliedFalse(result);
+  }
+
+  /**
    * Register a flow under `id`. The bridge subscribes to its `nodes`,
    * `edges`, and `viewport` signals and emits change events to all
    * transports.
@@ -330,15 +375,13 @@ export class AngflowAgentBridge {
       }
 
       // Pre-mutation snapshot for history capture. Skipped for non-mutating tools.
-      // Shallow-clone each element so subsequent in-place mutations (notably
-      // the drag fast-path in FlowStore) can't retroactively corrupt the
-      // snapshot we already captured.
+      // The raw store arrays, not copies: nothing mutates store items in place,
+      // and keeping identities lets an undo diff only what the call changed.
+      // Queued writes land first, so the snapshot matches the tool's draft.
       let snapshot: { nodes: readonly Node[]; edges: readonly Edge[] } | null = null;
-      if (this.history && (MUTATING_TOOLS.has(req.method) || isApplyChanges || isLayout)) {
-        snapshot = {
-          nodes: flow.getNodes().map((n) => ({ ...n })) as Node[],
-          edges: flow.getEdges().map((e) => ({ ...e })) as Edge[],
-        };
+      if (this.history && isMutating) {
+        flow.flushQueues();
+        snapshot = flow.getStoreGraph();
       }
 
       const result = await handler(flow, params);
@@ -426,8 +469,9 @@ export class AngflowAgentBridge {
 
   private recordOp(flowId: string, method: string, params: Record<string, unknown>, source?: string): void {
     if (!this.opLog) return;
-    // Deep-clone params (JSON-RPC data): the store keeps param node objects by
-    // reference and later in-place moves would otherwise rewrite the logged op.
+    // Deep-clone params (JSON-RPC data): an added node or edge is the params
+    // object itself, kept by reference in the store, so a later mutation of it
+    // (by the caller, say) would otherwise rewrite the logged op.
     const entry = this.opLog.append(flowId, { method, params: cloneParams(params), source });
     if (this.onOp) {
       try { this.onOp(entry); } catch (err) { this.reportError(err, { kind: 'dispatch', method }); }
@@ -475,7 +519,7 @@ export class AngflowAgentBridge {
       const params = {
         flowId: id,
         nodes: flow.getNodes(),
-        edges: flow.getEdges(),
+        edges: flow.getEdges().map(toAgentEdge),
         viewport: flow.getViewport(),
         selection: {
           nodeIds: flow.selectedNodes().map((n: Node) => n.id),
@@ -579,7 +623,7 @@ export class AngflowAgentBridge {
       }
       return {
         nodes,
-        edges,
+        edges: edges.map(toAgentEdge),
         viewport: flow.getViewport(),
         collapsedHiddenIds: flow.getCollapsedHiddenIds(),
       };
@@ -608,7 +652,7 @@ export class AngflowAgentBridge {
     });
 
     this.handlers.set('get_nodes', (flow) => flow.getNodes());
-    this.handlers.set('get_edges', (flow) => flow.getEdges());
+    this.handlers.set('get_edges', (flow) => flow.getEdges().map(toAgentEdge));
 
     this.handlers.set('get_node', (flow, params) => {
       const id = requireString(params, 'id');
@@ -617,7 +661,8 @@ export class AngflowAgentBridge {
 
     this.handlers.set('get_edge', (flow, params) => {
       const id = requireString(params, 'id');
-      return flow.getEdge(id) ?? null;
+      const edge = flow.getEdge(id);
+      return edge ? toAgentEdge(edge) : null;
     });
 
     this.handlers.set('add_node', (flow, params) => {
@@ -627,22 +672,23 @@ export class AngflowAgentBridge {
         raw['id'] = this.mintId(flow, 'node');
       }
       const node = validateNodeShape(raw, 'add_node');
-      assertNewIds(flow, 'node', [node], 'add_node');
-      flow.addNodes(node);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return flow.getNode(node.id) ?? null;
+      const draft = this.draftOf(flow);
+      assertNewIds(draft, 'node', [node], 'add_node');
+      draft.addNodes([node]);
+      return this.commit(flow, draft, 'add_node', draft.getNode(node.id) ?? null);
     });
 
-    this.handlers.set('group_nodes', async (flow, params) => {
+    this.handlers.set('group_nodes', (flow, params) => {
       const nodeIds = optionalStringArray(params, 'nodeIds');
       if (!nodeIds || nodeIds.length === 0) {
         throw new InvalidParamsError('Param "nodeIds" must be a non-empty array of strings.');
       }
+      const draft = this.draftOf(flow);
       for (const id of nodeIds) {
-        if (!flow.getNode(id)) throw new InvalidParamsError(`group_nodes: unknown node id "${id}".`);
+        if (!draft.hasNode(id)) throw new InvalidParamsError(`group_nodes: unknown node id "${id}".`);
       }
       const suppliedGroupId = typeof params['groupId'] === 'string' && params['groupId'] ? (params['groupId'] as string) : undefined;
-      if (suppliedGroupId && flow.getNode(suppliedGroupId)) {
+      if (suppliedGroupId && draft.hasNode(suppliedGroupId)) {
         throw new InvalidParamsError(`group_nodes: a node with id "${suppliedGroupId}" already exists.`);
       }
       const groupId = suppliedGroupId ?? this.mintId(flow, 'group');
@@ -651,45 +697,56 @@ export class AngflowAgentBridge {
       // padding/headerHeight: inline typeof (not optionalPositiveNumber) — 0 is a valid inset.
       const padding = typeof params['padding'] === 'number' ? (params['padding'] as number) : undefined;
       const headerHeight = typeof params['headerHeight'] === 'number' ? (params['headerHeight'] as number) : undefined;
-      await flow.groupNodes(nodeIds, { groupId, label, collapsed, padding, headerHeight });
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return { groupId };
+      // The service's planning reads the lookup. This draft is the store graph
+      // (the queues were just flushed), so the lookup describes the draft exactly.
+      const plan = flow.planGroupNodes(nodeIds, { groupId, label, collapsed, padding, headerHeight });
+      draft.replaceAll(plan.update(draft.nodes));
+      return this.commit(flow, draft, 'group_nodes', { groupId });
     });
 
-    this.handlers.set('set_node_group', async (flow, params) => {
+    this.handlers.set('set_node_group', (flow, params) => {
       const nodeId = requireString(params, 'nodeId');
-      if (!flow.getNode(nodeId)) throw new InvalidParamsError(`set_node_group: unknown node id "${nodeId}".`);
+      const draft = this.draftOf(flow);
+      if (!draft.hasNode(nodeId)) throw new InvalidParamsError(`set_node_group: unknown node id "${nodeId}".`);
       const rawGroup = params['groupId'];
       if (rawGroup !== null && typeof rawGroup !== 'string') {
         throw new InvalidParamsError('Param "groupId" must be a string or null.');
       }
       const groupId = rawGroup as string | null;
       if (groupId !== null) {
-        if (!flow.getNode(groupId)) throw new InvalidParamsError(`set_node_group: unknown group id "${groupId}".`);
-        if (groupId === nodeId || descendantIdsOf(nodeId, buildChildMap(flow.getNodes())).has(groupId)) {
+        if (!draft.hasNode(groupId)) throw new InvalidParamsError(`set_node_group: unknown group id "${groupId}".`);
+        if (groupId === nodeId || descendantIdsOf(nodeId, buildChildMap(draft.nodes)).has(groupId)) {
           throw new InvalidParamsError('set_node_group: groupId would create a cycle (it is the node or a descendant).');
         }
       }
-      await flow.setNodeGroup(nodeId, groupId);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return { nodeId, groupId };
+      // Planned from the lookup, which describes this draft (see group_nodes).
+      const patch = flow.planNodeGroup(nodeId, groupId);
+      if (patch) draft.updateNode(nodeId, patch);
+      return this.commit(flow, draft, 'set_node_group', { nodeId, groupId });
     });
 
     this.handlers.set('set_group_collapsed', (flow, params) => {
       const groupId = requireString(params, 'groupId');
-      if (!flow.getNode(groupId)) throw new InvalidParamsError(`set_group_collapsed: unknown group id "${groupId}".`);
+      const draft = this.draftOf(flow);
+      if (!draft.hasNode(groupId)) throw new InvalidParamsError(`set_group_collapsed: unknown group id "${groupId}".`);
       const collapsed = params['collapsed'];
       if (typeof collapsed !== 'boolean') throw new InvalidParamsError('Param "collapsed" must be a boolean.');
-      flow.setNodeCollapsed(groupId, collapsed);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return { groupId, collapsed };
+      draft.updateNode(groupId, { collapsed });
+      return this.commit(flow, draft, 'set_group_collapsed', { groupId, collapsed });
     });
 
     this.handlers.set('dissolve_group', async (flow, params) => {
       const groupId = requireString(params, 'groupId');
       if (!flow.getNode(groupId)) throw new InvalidParamsError(`dissolve_group: unknown group id "${groupId}".`);
+      // Service path: dissolveGroup runs onBeforeDelete and the delete callbacks.
       const memberIds = await flow.dissolveGroup(groupId);
-      return { dissolvedGroupId: groupId, memberIds };
+      const result = { dissolvedGroupId: groupId, memberIds };
+      // [] means nothing was emitted (veto / kept / deletable: false), or the group had no
+      // children; only a dissolve with members has an outcome to check.
+      if (memberIds.length === 0) return result;
+      await flow.whenSettled();
+      const stored = new Set(flow.getStoreGraph().nodes.map((n) => n.id));
+      return this.settledResult('dissolve_group', result, !stored.has(groupId) && memberIds.every((id) => stored.has(id)));
     });
 
     this.handlers.set('get_group_bounds', (flow, params) => {
@@ -700,57 +757,67 @@ export class AngflowAgentBridge {
 
     this.handlers.set('add_edge', (flow, params) => {
       const edge = validateEdgeShape(requireObject(params, 'edge'), 'add_edge');
-      assertNewIds(flow, 'edge', [edge], 'add_edge');
-      flow.addEdges(edge);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return flow.getEdge(edge.id) ?? null;
+      const draft = this.draftOf(flow);
+      assertNewIds(draft, 'edge', [edge], 'add_edge');
+      draft.addEdges([edge]);
+      return this.commit(flow, draft, 'add_edge', agentEdgeOrNull(draft.getEdge(edge.id)));
     });
 
     this.handlers.set('update_node', (flow, params) => {
       const id = requireString(params, 'id');
       const patch = requireObject(params, 'patch') as Partial<Node>;
       validateStylePatch(patch, 'update_node/patch', 'node');
-      flow.updateNode(id, patch);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return flow.getNode(id) ?? null;
+      const draft = this.draftOf(flow);
+      if (!draft.hasNode(id)) return null;
+      return this.commit(flow, draft, 'update_node', draft.updateNode(id, patch) ?? null);
     });
 
     this.handlers.set('update_edge', (flow, params) => {
       const id = requireString(params, 'id');
       const patch = requireObject(params, 'patch') as Partial<Edge>;
       validateStylePatch(patch, 'update_edge/patch', 'edge');
-      flow.updateEdge(id, patch);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return flow.getEdge(id) ?? null;
+      const draft = this.draftOf(flow);
+      if (!draft.hasEdge(id)) return null;
+      return this.commit(flow, draft, 'update_edge', agentEdgeOrNull(draft.updateEdge(id, patch)));
     });
 
     this.handlers.set('delete_elements', async (flow, params) => {
       const nodeIds = optionalStringArray(params, 'nodeIds');
       const edgeIds = optionalStringArray(params, 'edgeIds');
+      // Service path: deleteElements runs onBeforeDelete and the delete callbacks.
       const result = await flow.deleteElements({
         nodes: nodeIds?.map((id) => ({ id })) ?? [],
         edges: edgeIds?.map((id) => ({ id })) ?? [],
       });
-      return {
+      const out = {
         deletedNodeIds: result.deletedNodes.map((n: Node) => n.id),
         deletedEdgeIds: result.deletedEdges.map((e: Edge) => e.id),
       };
+      if (out.deletedNodeIds.length === 0 && out.deletedEdgeIds.length === 0) return out;
+      await flow.whenSettled();
+      const graph = flow.getStoreGraph();
+      const deadNodes = new Set(out.deletedNodeIds);
+      const deadEdges = new Set(out.deletedEdgeIds);
+      const applied = !graph.nodes.some((n) => deadNodes.has(n.id)) && !graph.edges.some((e) => deadEdges.has(e.id));
+      return this.settledResult('delete_elements', out, applied);
     });
 
     this.handlers.set('set_nodes', (flow, params) => {
       const nodes = requireArray(params, 'nodes').map((n, i) =>
         validateNodeShape(n, `set_nodes[${i}]`),
       );
-      flow.setNodes(nodes);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
+      const draft = this.draftOf(flow);
+      draft.replaceAll(nodes);
+      return this.commit(flow, draft, 'set_nodes', undefined);
     });
 
     this.handlers.set('set_edges', (flow, params) => {
       const edges = requireArray(params, 'edges').map((e, i) =>
         validateEdgeShape(e, `set_edges[${i}]`),
       );
-      flow.setEdges(edges);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
+      const draft = this.draftOf(flow);
+      draft.replaceAll(undefined, edges);
+      return this.commit(flow, draft, 'set_edges', undefined);
     });
 
     this.handlers.set('fit_view', async (flow, params) => {
@@ -831,7 +898,7 @@ export class AngflowAgentBridge {
     this.handlers.set('get_connected_edges', (flow, params) => {
       const nodeIds = optionalStringArray(params, 'nodeIds');
       if (!nodeIds) throw new InvalidParamsError('Param "nodeIds" must be an array of strings.');
-      return flow.getConnectedEdges(nodeIds);
+      return flow.getConnectedEdges(nodeIds).map(toAgentEdge);
     });
 
     this.handlers.set('get_node_connections', (flow, params) => {
@@ -916,56 +983,68 @@ export class AngflowAgentBridge {
       const nodes = requireArray(params, 'nodes').map((n, i) =>
         validateNodeShape(n, `add_nodes[${i}]`),
       );
-      assertNewIds(flow, 'node', nodes, 'add_nodes');
-      flow.addNodes(nodes);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return nodes.map((n) => flow.getNode(n.id)).filter((n): n is Node => !!n);
+      const draft = this.draftOf(flow);
+      assertNewIds(draft, 'node', nodes, 'add_nodes');
+      draft.addNodes(nodes);
+      return this.commit(flow, draft, 'add_nodes', nodes.map((n) => draft.getNode(n.id)).filter((n): n is Node => !!n));
     });
 
     this.handlers.set('add_edges', (flow, params) => {
       const edges = requireArray(params, 'edges').map((e, i) =>
         validateEdgeShape(e, `add_edges[${i}]`),
       );
-      assertNewIds(flow, 'edge', edges, 'add_edges');
-      flow.addEdges(edges);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return edges.map((e) => flow.getEdge(e.id)).filter((e): e is Edge => !!e);
+      const draft = this.draftOf(flow);
+      assertNewIds(draft, 'edge', edges, 'add_edges');
+      draft.addEdges(edges);
+      return this.commit(
+        flow,
+        draft,
+        'add_edges',
+        edges.map((e) => draft.getEdge(e.id)).filter((e): e is Edge => !!e).map(toAgentEdge),
+      );
     });
 
     this.handlers.set('update_node_data', (flow, params) => {
       const id = requireString(params, 'id');
       const dataPatch = requireObject(params, 'dataPatch');
-      flow.updateNodeData(id, dataPatch);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return flow.getNode(id) ?? null;
+      const draft = this.draftOf(flow);
+      if (!draft.hasNode(id)) return null;
+      return this.commit(flow, draft, 'update_node_data', draft.updateNodeData(id, dataPatch) ?? null);
     });
 
     this.handlers.set('update_edge_data', (flow, params) => {
       const id = requireString(params, 'id');
       const dataPatch = requireObject(params, 'dataPatch');
-      flow.updateEdgeData(id, dataPatch);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return flow.getEdge(id) ?? null;
+      const draft = this.draftOf(flow);
+      if (!draft.hasEdge(id)) return null;
+      return this.commit(flow, draft, 'update_edge_data', agentEdgeOrNull(draft.updateEdgeData(id, dataPatch)));
     });
 
-    this.handlers.set('select_nodes', (flow, params) => {
+    // Top-level selection tools keep the service path (they emit `select` changes), then settle.
+    this.handlers.set('select_nodes', async (flow, params) => {
       const nodeIds = optionalStringArray(params, 'nodeIds');
       if (!nodeIds) throw new InvalidParamsError('Param "nodeIds" must be an array of strings.');
       const additive = typeof params['additive'] === 'boolean' ? (params['additive'] as boolean) : false;
       flow.setSelection({ nodeIds, additive });
-      return { selectedNodeIds: flow.selectedNodes().map((n) => n.id) };
+      await flow.whenSettled();
+      const result = { selectedNodeIds: flow.selectedNodes().map((n) => n.id) };
+      return this.settledResult('select_nodes', result, selectionMatches(flow.getStoreGraph(), { nodeIds, additive }));
     });
 
-    this.handlers.set('select_edges', (flow, params) => {
+    this.handlers.set('select_edges', async (flow, params) => {
       const edgeIds = optionalStringArray(params, 'edgeIds');
       if (!edgeIds) throw new InvalidParamsError('Param "edgeIds" must be an array of strings.');
       const additive = typeof params['additive'] === 'boolean' ? (params['additive'] as boolean) : false;
       flow.setSelection({ edgeIds, additive });
-      return { selectedEdgeIds: flow.selectedEdges().map((e) => e.id) };
+      await flow.whenSettled();
+      const result = { selectedEdgeIds: flow.selectedEdges().map((e) => e.id) };
+      return this.settledResult('select_edges', result, selectionMatches(flow.getStoreGraph(), { edgeIds, additive }));
     });
 
-    this.handlers.set('deselect_all', (flow) => {
+    this.handlers.set('deselect_all', async (flow) => {
       flow.setSelection({ nodeIds: [], edgeIds: [], additive: false });
+      await flow.whenSettled();
+      return this.settledResult('deselect_all', undefined, selectionMatches(flow.getStoreGraph(), { additive: false }));
     });
 
     this.handlers.set('apply_changes', async (flow, params) => {
@@ -990,8 +1069,8 @@ export class AngflowAgentBridge {
 
       // apply_changes' delete_elements op uses the same element selection as
       // the delete_elements tool (cascade, `deletable`) but bypasses
-      // onBeforeDelete, so the whole batch can roll back by snapshot (the
-      // host hook can't take part in a rollback-capable batch). Warn once per
+      // onBeforeDelete: it runs on the batch's draft, which a failure discards
+      // (the host hook can't take part in a discardable batch). Warn once per
       // bridge lifetime if the host actually has the veto hook registered —
       // otherwise the silent veto-loss is very hard to discover.
       if (!this.warnedOnBeforeDeleteBypass && flow.hasOnBeforeDeleteHook()) {
@@ -1005,90 +1084,57 @@ export class AngflowAgentBridge {
         }
       }
 
-      // Capture snapshot for rollback. Viewport is intentionally excluded.
-      // Shallow-clone each element so in-place field assignments (e.g.
-      // FlowStore's drag fast-path writing `node.position` / `node.dragging`)
-      // cannot corrupt the snapshot mid-batch. We do not deep-clone `data`
-      // because mutating `data` directly violates the documented contract.
-      const snapshot = {
-        nodes: flow.getNodes().map((n) => ({ ...n })) as Node[],
-        edges: flow.getEdges().map((e) => ({ ...e })) as Edge[],
-      };
-
+      // Every op runs on one draft; later ops see earlier ones through it. On
+      // failure the draft is discarded: nothing is committed or emitted. On
+      // success it commits once. A delete op awaits its selection (microtasks only).
+      const draft = this.draftOf(flow);
       const results: Array<{ ok: true; value: unknown }> = [];
-      // Non-delete ops run synchronously; a delete_elements op awaits its selection
-      // (microtasks only).
-      let failure = null as { failedIndex: number; cause: unknown } | null;
-      let i = 0;
-      while (i < ops.length && !failure) {
-        for (; i < ops.length && ops[i]['op'] !== 'delete_elements'; i++) {
-          try {
-            results.push({ ok: true, value: executeOp(flow, ops[i]) });
-          } catch (err) {
-            failure = { failedIndex: i, cause: err };
-            break;
-          }
-        }
-        if (failure || i >= ops.length) break;
+      for (let i = 0; i < ops.length; i++) {
         try {
-          results.push({ ok: true, value: await executeDeleteOp(flow, ops[i]) });
+          const op = ops[i];
+          const value = op['op'] === 'delete_elements' ? await executeDeleteOp(draft, op) : executeOp(draft, op);
+          results.push({ ok: true, value });
         } catch (err) {
-          failure = { failedIndex: i, cause: err };
-          break;
+          throw new ApplyChangesError(i, err instanceof Error ? err.message : String(err));
         }
-        i++;
       }
-
-      if (failure) {
-        flow.setNodes(snapshot.nodes as Node[]);
-        flow.setEdges(snapshot.edges as Edge[]);
-        flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-        const f = failure as { failedIndex: number; cause: unknown };
-        const message = f.cause instanceof Error ? f.cause.message : String(f.cause);
-        throw new ApplyChangesError(f.failedIndex, message);
-      }
-
-      return { results };
+      return this.commit(flow, draft, 'apply_changes', { results });
     });
 
-    this.handlers.set('undo', (flow, params) => {
+    this.handlers.set('undo', async (flow, params) => {
       if (!this.history) return { undone: 0, canUndo: false, canRedo: false };
       const flowId = this.findFlowId(flow);
       if (!flowId) return { undone: 0, canUndo: false, canRedo: false };
       const steps = typeof params['steps'] === 'number' ? (params['steps'] as number) : 1;
-      const current = {
-        nodes: flow.getNodes().map((n) => ({ ...n })) as Node[],
-        edges: flow.getEdges().map((e) => ({ ...e })) as Edge[],
-      };
-      const result = this.history.undo(flowId, steps, current);
-      if (result) {
-        flow.setNodes(result.snapshot.nodes as Node[]);
-        flow.setEdges(result.snapshot.edges as Edge[]);
-        flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      }
+      const draft = this.draftOf(flow);
+      const result = this.history.undo(flowId, steps, flow.getStoreGraph());
+      if (result) draft.replaceAll(result.snapshot.nodes, result.snapshot.edges);
+      const applied = await this.commitDraft(flow, draft);
       this.emitHistory(flowId);
       const status = this.history.status(flowId);
-      return { undone: result?.consumed ?? 0, canUndo: status.canUndo, canRedo: status.canRedo };
+      return this.settledResult(
+        'undo',
+        { undone: result?.consumed ?? 0, canUndo: status.canUndo, canRedo: status.canRedo },
+        applied,
+      );
     });
 
-    this.handlers.set('redo', (flow, params) => {
+    this.handlers.set('redo', async (flow, params) => {
       if (!this.history) return { redone: 0, canUndo: false, canRedo: false };
       const flowId = this.findFlowId(flow);
       if (!flowId) return { redone: 0, canUndo: false, canRedo: false };
       const steps = typeof params['steps'] === 'number' ? (params['steps'] as number) : 1;
-      const current = {
-        nodes: flow.getNodes().map((n) => ({ ...n })) as Node[],
-        edges: flow.getEdges().map((e) => ({ ...e })) as Edge[],
-      };
-      const result = this.history.redo(flowId, steps, current);
-      if (result) {
-        flow.setNodes(result.snapshot.nodes as Node[]);
-        flow.setEdges(result.snapshot.edges as Edge[]);
-        flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      }
+      const draft = this.draftOf(flow);
+      const result = this.history.redo(flowId, steps, flow.getStoreGraph());
+      if (result) draft.replaceAll(result.snapshot.nodes, result.snapshot.edges);
+      const applied = await this.commitDraft(flow, draft);
       this.emitHistory(flowId);
       const status = this.history.status(flowId);
-      return { redone: result?.consumed ?? 0, canUndo: status.canUndo, canRedo: status.canRedo };
+      return this.settledResult(
+        'redo',
+        { redone: result?.consumed ?? 0, canUndo: status.canUndo, canRedo: status.canRedo },
+        applied,
+      );
     });
 
     this.handlers.set('history_status', (flow) => {
@@ -1230,20 +1276,28 @@ export class AngflowAgentBridge {
       // (possibly async) layout fn ran — e.g. a human deleted a node. Only
       // nodes that still exist are moved, reported, and counted for history.
       const actuallyApplied: Record<string, { x: number; y: number }> = {};
+      const before = new Map<string, Node>();
       for (const [id, position] of Object.entries(applied)) {
-        if (!flow.getNode(id)) continue;
+        const node = flow.getNode(id);
+        if (!node) continue;
         actuallyApplied[id] = position;
+        before.set(id, node);
       }
       // Honors the host's [animate] input: positions tween when it's on, and
       // the await keeps the subsequent fitView measuring settled positions.
       // Layout fns emit flow-absolute coordinates, so apply in absolute space:
       // setNodePositions resolves each parented child against its parent's new
       // position, keeping grouped children inside their group.
+      // Service path (it may tween), then settle so a controlled host's rebind
+      // has landed before the check and the fit measure the final positions.
       await flow.setNodePositions(actuallyApplied, { coordinateSpace: 'absolute' });
+      const moved = Object.keys(actuallyApplied).length > 0;
+      if (moved) await flow.whenSettled();
+      const positionsApplied = !moved || layoutLanded(flow, actuallyApplied, before);
 
       const shouldFit = params['fitView'] !== false;
       let fit: { zoom: number; clamped: boolean; ended: boolean } | null = null;
-      if (shouldFit && Object.keys(actuallyApplied).length > 0) {
+      if (shouldFit && moved) {
         try {
           const target = flow.measureFitView({ minZoom });
           const ended = target !== null ? await flow.fitView({ minZoom }) : false;
@@ -1254,7 +1308,7 @@ export class AngflowAgentBridge {
           this.reportError(err, { kind: 'dispatch', method: 'layout_nodes' });
         }
       }
-      return { positions: actuallyApplied, fit };
+      return this.settledResult('layout_nodes', { positions: actuallyApplied, fit }, positionsApplied);
     });
   }
 }
@@ -1263,20 +1317,20 @@ class FlowNotFoundError extends Error {}
 class InvalidParamsError extends Error {}
 
 /**
- * Reject adds whose id already exists in the flow (changesets ignore an 'add'
+ * Reject adds whose id already exists in the draft (changesets ignore an 'add'
  * for an existing id, which would otherwise look like a successful create) or
- * repeats within the same batch. Inside apply_changes the flow already holds
- * earlier ops' adds, so those count as existing.
+ * repeats within the same call. Inside apply_changes the draft already holds
+ * earlier ops' adds (and lacks earlier ops' deletes), so those count accordingly.
  */
 function assertNewIds(
-  flow: NgFlowService,
+  draft: GraphDraft,
   kind: 'node' | 'edge',
   items: ReadonlyArray<{ id: string }>,
   label: string,
 ): void {
   const seen = new Set<string>();
   for (const { id } of items) {
-    const exists = kind === 'node' ? !!flow.getNode(id) : !!flow.getEdge(id);
+    const exists = kind === 'node' ? draft.hasNode(id) : draft.hasEdge(id);
     if (exists) throw new InvalidParamsError(`${label}: a ${kind} with id "${id}" already exists.`);
     if (seen.has(id)) throw new InvalidParamsError(`${label}: duplicate ${kind} id "${id}" in the batch.`);
     seen.add(id);
@@ -1338,7 +1392,7 @@ function signatureOf(params: {
     t: edge.type ?? null,
     h: edge.hidden === true,
     a: edge.animated === true,
-    l: edge.label ?? null,
+    l: agentLabel(edge.label),
     d: edge.data ?? null,
     s: edge.style ?? null,
   }));
@@ -1351,39 +1405,96 @@ function signatureOf(params: {
   }
 }
 
-/** apply_changes' delete_elements op: the delete_elements tool's element selection, without onBeforeDelete. */
-async function executeDeleteOp(flow: NgFlowService, op: Record<string, unknown>): Promise<unknown> {
+/**
+ * Agent payloads carry string labels only: any other label (a TemplateRef, say) is sent
+ * as `null`. Edges whose label is absent or a string are passed through as is.
+ */
+function toAgentEdge<E extends Edge>(edge: E): E {
+  const label: unknown = edge.label;
+  return label === undefined || label === null || typeof label === 'string' ? edge : ({ ...edge, label: null } as unknown as E);
+}
+
+function agentEdgeOrNull(edge: Edge | undefined): Edge | null {
+  return edge ? toAgentEdge(edge) : null;
+}
+
+function agentLabel(label: unknown): string | null {
+  return typeof label === 'string' ? label : null;
+}
+
+/**
+ * Mark a result whose commit the host didn't apply: an object gains `applied: false`
+ * (on a shallow copy), an array becomes `{ items, applied: false }`, and `null` /
+ * `undefined` becomes `{ applied: false }`.
+ */
+function withAppliedFalse(result: unknown): unknown {
+  if (result === null || result === undefined) return { applied: false };
+  if (Array.isArray(result)) return { items: result, applied: false };
+  if (typeof result === 'object') return { ...(result as Record<string, unknown>), applied: false };
+  return { value: result, applied: false };
+}
+
+/**
+ * Whether the stored selection is what `setSelection(params)` asked for: every
+ * requested (existing) node / edge is selected and, unless `additive`, nothing else is.
+ */
+function selectionMatches(
+  graph: { nodes: readonly Node[]; edges: readonly Edge[] },
+  params: { nodeIds?: readonly string[]; edgeIds?: readonly string[]; additive: boolean },
+): boolean {
+  const wantNodes = new Set(params.nodeIds ?? []);
+  const wantEdges = new Set(params.edgeIds ?? []);
+  const ok = (item: { id: string; selected?: boolean }, want: ReadonlySet<string>) =>
+    want.has(item.id) ? item.selected === true : params.additive || !item.selected;
+  return graph.nodes.every((n) => ok(n, wantNodes)) && graph.edges.every((e) => ok(e, wantEdges));
+}
+
+/** Within this distance a laid-out node counts as already at its target. */
+const LAYOUT_EPSILON = 1e-6;
+
+/**
+ * Whether `layout_nodes`' moves reached the store. A moved node is a new object
+ * (applyChanges replaces it), so a node that is still the object captured before
+ * the apply must already sit at its target: the tween skips zero-distance moves.
+ * Its target is flow-absolute; a top-level node's `position` is compared as is
+ * (setNodePositions passes it through), a child's resolved absolute position too.
+ */
+function layoutLanded(
+  flow: NgFlowService,
+  positions: Record<string, { x: number; y: number }>,
+  before: ReadonlyMap<string, Node>,
+): boolean {
+  const near = (a: { x: number; y: number }, b: { x: number; y: number }) =>
+    Math.abs(a.x - b.x) <= LAYOUT_EPSILON && Math.abs(a.y - b.y) <= LAYOUT_EPSILON;
+  for (const [id, target] of Object.entries(positions)) {
+    const node = flow.getNode(id);
+    if (!node || node !== before.get(id)) continue;
+    const abs = flow.getAbsolutePosition(id);
+    if (!near(node.position, target) && !(abs && near(abs, target))) return false;
+  }
+  return true;
+}
+
+/** apply_changes' delete_elements op: the delete_elements tool's element selection, on the draft, without onBeforeDelete. */
+async function executeDeleteOp(draft: GraphDraft, op: Record<string, unknown>): Promise<unknown> {
   const nodeIds = Array.isArray(op['nodeIds']) ? (op['nodeIds'] as string[]) : [];
   const edgeIds = Array.isArray(op['edgeIds']) ? (op['edgeIds'] as string[]) : [];
   // Same selection as NgFlowService.deleteElements (descendants, deletable, connected
-  // edges), but no onBeforeDelete: the batch rolls back by snapshot and the host hook
+  // edges), but no onBeforeDelete: a failing batch discards its draft and the host hook
   // can't take part in that. With no hook getElementsToRemove only yields microtasks,
   // so nothing renders and no user event runs mid-batch.
-  const graph = flow.getStoreGraph();
-  const { nodes, edges } = await getElementsToRemove({
-    nodesToRemove: nodeIds.map((id) => ({ id })),
-    edgesToRemove: edgeIds.map((id) => ({ id })),
-    nodes: graph.nodes,
-    edges: graph.edges,
-  });
-  const deadNodes = new Set(nodes.map((n) => n.id));
-  const deadEdges = new Set(edges.map((e) => e.id));
-  if (deadNodes.size > 0) flow.setNodes((ns) => ns.filter((n) => !deadNodes.has(n.id)));
-  if (deadEdges.size > 0) flow.setEdges((es) => es.filter((e) => !deadEdges.has(e.id)));
-  flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-  return { deletedNodeIds: [...deadNodes], deletedEdgeIds: [...deadEdges] };
+  return draft.deleteElements(nodeIds, edgeIds);
 }
 
-function executeOp(flow: NgFlowService, op: Record<string, unknown>): unknown {
+function executeOp(draft: GraphDraft, op: Record<string, unknown>): unknown {
   const kind = op['op'];
   // `delete_elements` is handled by `executeDeleteOp` (async).
   switch (kind) {
     case 'add_node': {
       const node = validateNodeShape(op['node'], 'apply_changes/add_node');
-      assertNewIds(flow, 'node', [node], 'apply_changes/add_node');
-      flow.addNodes(node);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return flow.getNode(node.id) ?? null;
+      assertNewIds(draft, 'node', [node], 'apply_changes/add_node');
+      draft.addNodes([node]);
+      return draft.getNode(node.id) ?? null;
     }
     case 'add_nodes': {
       const nodes = op['nodes'];
@@ -1396,16 +1507,15 @@ function executeOp(flow: NgFlowService, op: Record<string, unknown>): unknown {
       const validated = nodes.map((n, i) =>
         validateNodeShape(n, `apply_changes/add_nodes[${i}]`),
       );
-      assertNewIds(flow, 'node', validated, 'apply_changes/add_nodes');
-      flow.addNodes(validated);
-      return validated.map((n) => flow.getNode(n.id)).filter((n): n is Node => !!n);
+      assertNewIds(draft, 'node', validated, 'apply_changes/add_nodes');
+      draft.addNodes(validated);
+      return validated.map((n) => draft.getNode(n.id)).filter((n): n is Node => !!n);
     }
     case 'add_edge': {
       const edge = validateEdgeShape(op['edge'], 'apply_changes/add_edge');
-      assertNewIds(flow, 'edge', [edge], 'apply_changes/add_edge');
-      flow.addEdges(edge);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return flow.getEdge(edge.id) ?? null;
+      assertNewIds(draft, 'edge', [edge], 'apply_changes/add_edge');
+      draft.addEdges([edge]);
+      return agentEdgeOrNull(draft.getEdge(edge.id));
     }
     case 'add_edges': {
       const edges = op['edges'];
@@ -1418,68 +1528,61 @@ function executeOp(flow: NgFlowService, op: Record<string, unknown>): unknown {
       const validated = edges.map((e, i) =>
         validateEdgeShape(e, `apply_changes/add_edges[${i}]`),
       );
-      assertNewIds(flow, 'edge', validated, 'apply_changes/add_edges');
-      flow.addEdges(validated);
-      return validated.map((e) => flow.getEdge(e.id)).filter((e): e is Edge => !!e);
+      assertNewIds(draft, 'edge', validated, 'apply_changes/add_edges');
+      draft.addEdges(validated);
+      return validated.map((e) => draft.getEdge(e.id)).filter((e): e is Edge => !!e).map(toAgentEdge);
     }
     case 'update_node': {
       const id = op['id'];
       const patch = op['patch'];
       if (typeof id !== 'string') throw new InvalidParamsError('update_node: "id" must be a string.');
       if (!patch || typeof patch !== 'object') throw new InvalidParamsError('update_node: "patch" must be an object.');
-      if (!flow.getNode(id)) throw new InvalidParamsError(`update_node: node "${id}" not found.`);
+      if (!draft.hasNode(id)) throw new InvalidParamsError(`update_node: node "${id}" not found.`);
       validateStylePatch(patch, 'apply_changes/update_node', 'node');
-      flow.updateNode(id, patch as Partial<Node>);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return flow.getNode(id) ?? null;
+      return draft.updateNode(id, patch as Partial<Node>) ?? null;
     }
     case 'update_node_data': {
       const id = op['id'];
       const dataPatch = op['dataPatch'];
       if (typeof id !== 'string') throw new InvalidParamsError('update_node_data: "id" must be a string.');
       if (!dataPatch || typeof dataPatch !== 'object') throw new InvalidParamsError('update_node_data: "dataPatch" must be an object.');
-      if (!flow.getNode(id)) throw new InvalidParamsError(`update_node_data: node "${id}" not found.`);
-      flow.updateNodeData(id, dataPatch as Record<string, unknown>);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return flow.getNode(id) ?? null;
+      if (!draft.hasNode(id)) throw new InvalidParamsError(`update_node_data: node "${id}" not found.`);
+      return draft.updateNodeData(id, dataPatch as Record<string, unknown>) ?? null;
     }
     case 'update_edge': {
       const id = op['id'];
       const patch = op['patch'];
       if (typeof id !== 'string') throw new InvalidParamsError('update_edge: "id" must be a string.');
       if (!patch || typeof patch !== 'object') throw new InvalidParamsError('update_edge: "patch" must be an object.');
-      if (!flow.getEdge(id)) throw new InvalidParamsError(`update_edge: edge "${id}" not found.`);
+      if (!draft.hasEdge(id)) throw new InvalidParamsError(`update_edge: edge "${id}" not found.`);
       validateStylePatch(patch, 'apply_changes/update_edge', 'edge');
-      flow.updateEdge(id, patch as Partial<Edge>);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return flow.getEdge(id) ?? null;
+      return agentEdgeOrNull(draft.updateEdge(id, patch as Partial<Edge>));
     }
     case 'update_edge_data': {
       const id = op['id'];
       const dataPatch = op['dataPatch'];
       if (typeof id !== 'string') throw new InvalidParamsError('update_edge_data: "id" must be a string.');
       if (!dataPatch || typeof dataPatch !== 'object') throw new InvalidParamsError('update_edge_data: "dataPatch" must be an object.');
-      if (!flow.getEdge(id)) throw new InvalidParamsError(`update_edge_data: edge "${id}" not found.`);
-      flow.updateEdgeData(id, dataPatch as Record<string, unknown>);
-      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
-      return flow.getEdge(id) ?? null;
+      if (!draft.hasEdge(id)) throw new InvalidParamsError(`update_edge_data: edge "${id}" not found.`);
+      return agentEdgeOrNull(draft.updateEdgeData(id, dataPatch as Record<string, unknown>));
     }
     case 'select_nodes': {
       const nodeIds = op['nodeIds'];
       if (!Array.isArray(nodeIds)) throw new InvalidParamsError('select_nodes: "nodeIds" must be an array.');
       const additive = typeof op['additive'] === 'boolean' ? (op['additive'] as boolean) : false;
-      flow.setSelection({ nodeIds: nodeIds as string[], additive });
+      // A select op sets `selected` on the draft: the host sees `replace` changes, not `select`.
+      draft.select({ nodeIds: nodeIds as string[], additive });
       return null;
     }
     case 'select_edges': {
       const edgeIds = op['edgeIds'];
       if (!Array.isArray(edgeIds)) throw new InvalidParamsError('select_edges: "edgeIds" must be an array.');
       const additive = typeof op['additive'] === 'boolean' ? (op['additive'] as boolean) : false;
-      flow.setSelection({ edgeIds: edgeIds as string[], additive });
+      draft.select({ edgeIds: edgeIds as string[], additive });
       return null;
     }
     case 'deselect_all': {
-      flow.setSelection({ nodeIds: [], edgeIds: [], additive: false });
+      draft.select({ nodeIds: [], edgeIds: [], additive: false });
       return null;
     }
     default:

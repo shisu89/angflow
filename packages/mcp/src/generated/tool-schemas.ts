@@ -351,7 +351,7 @@ export const AGENT_TOOL_SCHEMAS: AgentToolSchema[] = [
   },
   {
     "name": "dissolve_group",
-    "description": "Remove a group node; its direct children survive (reparented to the group's parent, kept where drawn, except an extent: parent child overhanging a grandparent, which is clamped into it). Returns { dissolvedGroupId, memberIds }; memberIds is [] when the delete is vetoed, narrowed to keep the group, or blocked by deletable: false (the children are restored).",
+    "description": "Remove a group node; its direct children survive (reparented to the group's parent, kept where drawn, except an extent: parent child overhanging a grandparent, which is clamped into it). Returns { dissolvedGroupId, memberIds }; memberIds is [] when the delete is vetoed, narrowed to keep the group, or blocked by deletable: false (nothing changes).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1171,7 +1171,7 @@ export const AGENT_TOOL_SCHEMAS: AgentToolSchema[] = [
   },
   {
     "name": "apply_changes",
-    "description": "Atomically apply a batch of mutating ops in a single reactivity cycle. On any error the entire batch is rolled back (snapshot of nodes/edges restored), and a JSON-RPC error returns with data.failedIndex pointing at the bad op. Use this to build/edit graphs in one round trip. Allowed ops: add_node, add_nodes, add_edge, add_edges, update_node, update_node_data, update_edge, update_edge_data, delete_elements, select_nodes, select_edges, deselect_all. Op shape mirrors the corresponding individual tool params, with an extra `op` field. delete_elements ops cascade to descendants and skip deletable: false like the delete_elements tool, but do not call the host's onBeforeDelete.",
+    "description": "Atomically apply a batch of mutating ops: they run on a draft of the graph, in order (later ops see earlier ones), and the draft is committed once. On any error nothing is committed, and a JSON-RPC error returns with data.failedIndex pointing at the bad op. Use this to build/edit graphs in one round trip. Allowed ops: add_node, add_nodes, add_edge, add_edges, update_node, update_node_data, update_edge, update_edge_data, delete_elements, select_nodes, select_edges, deselect_all. Op shape mirrors the corresponding individual tool params, with an extra `op` field. delete_elements ops cascade to descendants and skip deletable: false like the delete_elements tool, but do not call the host's onBeforeDelete. The result carries applied: false when the host did not apply the commit (a controlled flow that ignores its change events).",
     "inputSchema": {
       "type": "object",
       "properties": {

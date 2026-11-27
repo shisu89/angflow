@@ -1,4 +1,4 @@
-import { Injectable, inject, computed, signal, DestroyRef, type Signal } from '@angular/core';
+import { Injectable, Injector, afterNextRender, inject, computed, signal, DestroyRef, type Signal } from '@angular/core';
 import { DOCUMENT } from '@angular/common';
 import {
   pointToRendererPoint,
@@ -66,6 +66,7 @@ const BUILT_IN_EDGE_TYPE_NAMES = ['default', 'bezier', 'straight', 'step', 'smoo
 export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge = Edge> {
   private store = injectFlowStore<NodeType, EdgeType>();
   private destroyRef = inject(DestroyRef);
+  private readonly injector = inject(Injector);
   private readonly doc = inject(DOCUMENT, { optional: true });
 
   // ── Reactive signal properties ────────────────────────────────────────
@@ -359,6 +360,38 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
   }
 
   /**
+   * @internal Agent bridge: flushes the queues, then waits until the attached flow has rendered,
+   * so a controlled host's `[nodes]` / `[edges]` rebind (from the flushed changesets) has reached
+   * the store. With no flow attached (no `<ng-flow>` DOM node), it waits one microtask instead.
+   * Registering the render hook schedules a render in both zoneless and zonal (hybrid) mode, so
+   * this resolves even when nothing is dirty; it also resolves if the flow is destroyed first.
+   */
+  async whenSettled(): Promise<void> {
+    this.store.flushQueues();
+    if (this.store.domNode() === null) {
+      await Promise.resolve();
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let unregister = (): void => {};
+      try {
+        unregister = this.destroyRef.onDestroy(resolve);
+      } catch {
+        // Already destroyed: nothing will render.
+        resolve();
+        return;
+      }
+      afterNextRender(
+        () => {
+          unregister();
+          resolve();
+        },
+        { injector: this.injector },
+      );
+    });
+  }
+
+  /**
    * @internal The live store arrays (not copies), for the agent bridge's drafts and snapshots.
    * Callers must not mutate them.
    */
@@ -462,6 +495,21 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     nodeIds: string[],
     opts?: { groupId?: string; label?: string; collapsed?: boolean; padding?: number; headerHeight?: number },
   ): Promise<string> {
+    const plan = this.planGroupNodes(nodeIds, opts);
+    this.setNodes(plan.update);
+    return plan.groupId;
+  }
+
+  /**
+   * @internal The {@link groupNodes} computation, shared with the agent bridge so the math has
+   * one source. Reads the current lookup (absolute positions and measured sizes) and returns
+   * the group id plus a pure nodes updater: it reparents and repositions the members and appends
+   * the group. Throws if `opts.groupId` already exists.
+   */
+  planGroupNodes(
+    nodeIds: string[],
+    opts?: { groupId?: string; label?: string; collapsed?: boolean; padding?: number; headerHeight?: number },
+  ): { groupId: string; update: (nodes: NodeType[]) => NodeType[] } {
     const groupId = opts?.groupId ?? `group_${nodeIds.join('-')}`;
     if (this.getNode(groupId)) {
       throw new Error(`groupNodes: a node with id "${groupId}" already exists.`);
@@ -499,40 +547,54 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
 
     // One write: reparent and reposition the members, and append the group
     // (adoptUserNodes resolves children listed before their parent).
-    this.setNodes((prev) => [
+    const update = (prev: NodeType[]): NodeType[] => [
       ...prev.map((n) => {
         const position = relative.get(n.id);
         return position ? { ...n, parentId: groupId, position } : n;
       }),
       groupNode,
-    ]);
-    return groupId;
+    ];
+    return { groupId, update };
   }
 
   /**
    * Reparent a node into `groupId` (or detach to top-level when `null`), keeping
    * it visually fixed. Caller must ensure no cycle (the agent bridge guards this).
-   * Delegates to {@link changeParent}, so the reparent is one queued `replace`
-   * change, applied or emitted on the next microtask.
+   * The new position is computed by `changeParentNode`, as in {@link changeParent},
+   * and applied through one {@link updateNode} call, so the reparent is one queued
+   * `replace` change, applied or emitted on the next microtask.
    * Detaching (`null`) a node with `extent: 'parent'` also clears `extent` in
    * that changeset, as {@link dissolveGroup} does: a top-level node cannot use a
    * parent extent (error 005 on every drag frame otherwise).
    * A missing node or a missing (non-null) group is a silent no-op.
    */
   async setNodeGroup(nodeId: string, groupId: string | null): Promise<void> {
+    const patch = this.planNodeGroup(nodeId, groupId);
+    if (patch) this.updateNode(nodeId, patch);
+  }
+
+  /**
+   * @internal The {@link setNodeGroup} computation, shared with the agent bridge: the patch
+   * (`parentId`, `position`, and `extent: undefined` when detaching an `extent: 'parent'` node)
+   * that reparents `nodeId` while keeping it where it is drawn, from the current lookup.
+   * `null` for a missing node, a missing (non-null) group, or `groupId === nodeId`.
+   */
+  planNodeGroup(nodeId: string, groupId: string | null): Partial<NodeType> | null {
     const node = this.getNode(nodeId);
-    if (!node) return;
+    if (!node) return null;
     // Don't orphan parentId against a non-existent group (corrupts absolute coords).
-    if (groupId != null && !this.getNode(groupId)) return;
-    if (groupId != null || node.extent !== 'parent') {
-      this.changeParent(nodeId, groupId);
-      return;
-    }
-    // changeParent stays verbatim with upstream React; the extent clear is
-    // angflow-only, so it rides on the same updateNode call here.
-    changeParentNode(nodeId, this.store.nodeLookup, null, this.store.nodeOrigin(), ({ nodeId: id, x, y }) => {
-      this.updateNode(id, { parentId: undefined, extent: undefined, position: { x, y } } as Partial<NodeType>);
+    if (groupId != null && !this.getNode(groupId)) return null;
+    // The extent clear is angflow-only; changeParent stays verbatim with upstream React.
+    const clearExtent = groupId == null && node.extent === 'parent';
+    let patch: Partial<NodeType> | null = null;
+    changeParentNode(nodeId, this.store.nodeLookup, groupId, this.store.nodeOrigin(), ({ parentId: nextParentId, x, y }) => {
+      patch = {
+        parentId: nextParentId ?? undefined,
+        position: { x, y },
+        ...(clearExtent ? { extent: undefined } : {}),
+      } as Partial<NodeType>;
     });
+    return patch;
   }
 
   /**

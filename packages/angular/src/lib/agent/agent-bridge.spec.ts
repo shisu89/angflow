@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { TestBed } from '@angular/core/testing';
-import { Injector, provideZonelessChangeDetection } from '@angular/core';
+import type { ComponentFixture } from '@angular/core/testing';
+import { Component, Injector, afterEveryRender, inject, provideZonelessChangeDetection, signal } from '@angular/core';
+import type { Type } from '@angular/core';
+import type { EdgeChangeset, NodeChange, NodeChangeset } from '@angflow/system';
+import { NgFlowComponent } from '../container/ng-flow/ng-flow.component';
 import { FlowStore } from '../services/flow-store.service';
 import { NgFlowService } from '../services/ng-flow.service';
 import { AngflowAgentBridge } from './agent-bridge.service';
@@ -3002,5 +3006,478 @@ describe('connection tools (#6114)', () => {
   it('get_handle_connections no longer exists (-32601)', async () => {
     const bridge = await bridgeWithEdges();
     await expect(bridge.callTool('get_handle_connections', { nodeId: 'a', type: 'source' })).rejects.toMatchObject({ code: -32601 });
+  });
+});
+
+// ── Draft, commit once, settle (E2a-1 §1.9) ─────────────────────────────
+
+class FakeResizeObserver {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+
+function stubDomGlobals(): void {
+  vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: false,
+    media: query,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+}
+
+const hostSeedNodes = (): Node[] => [
+  { id: 'a', position: { x: 0, y: 0 }, data: { label: 'A' } },
+  { id: 'b', position: { x: 200, y: 0 }, data: { label: 'B' } },
+];
+const hostSeedEdges = (): Edge[] => [{ id: 'ab', source: 'a', target: 'b' }];
+
+/** A controlled `<ng-flow>` host: `[nodes]` / `[edges]` re-bound from the change outputs while `apply` is on. */
+@Component({
+  selector: 'test-controlled-bridge-host',
+  standalone: true,
+  imports: [NgFlowComponent],
+  template: `<ng-flow
+    [nodes]="nodes()"
+    [edges]="edges()"
+    (nodesChange)="onNodesChange($event)"
+    (edgesChange)="onEdgesChange($event)"
+    (init)="onInit($event)"
+  />`,
+})
+class ControlledBridgeHost {
+  private readonly bridge = inject(AngflowAgentBridge);
+  readonly nodes = signal<Node[]>(hostSeedNodes());
+  readonly edges = signal<Edge[]>(hostSeedEdges());
+  apply = true;
+  readonly nodeChangesets: NodeChange<Node>[][] = [];
+  flow: NgFlowService | null = null;
+
+  onNodesChange(changes: NodeChangeset<Node>): void {
+    this.nodeChangesets.push(changes.toArray());
+    if (this.apply) this.nodes.set(changes.applyTo(this.nodes()));
+  }
+  onEdgesChange(changes: EdgeChangeset<Edge>): void {
+    if (this.apply) this.edges.set(changes.applyTo(this.edges()));
+  }
+  onInit(flow: NgFlowService): void {
+    this.flow = flow;
+    this.bridge.register('host', flow);
+  }
+}
+
+/** An uncontrolled `<ng-flow>` host (`[defaultNodes]` / `[defaultEdges]`). */
+@Component({
+  selector: 'test-uncontrolled-bridge-host',
+  standalone: true,
+  imports: [NgFlowComponent],
+  template: `<ng-flow [defaultNodes]="initialNodes" [defaultEdges]="initialEdges" (init)="onInit($event)" />`,
+})
+class UncontrolledBridgeHost {
+  private readonly bridge = inject(AngflowAgentBridge);
+  readonly initialNodes = hostSeedNodes();
+  readonly initialEdges = hostSeedEdges();
+  flow: NgFlowService | null = null;
+
+  onInit(flow: NgFlowService): void {
+    this.flow = flow;
+    this.bridge.register('host', flow);
+  }
+}
+
+async function mountBridgeHost<T>(
+  host: Type<T>,
+  opts: { transports?: AgentTransport[]; layout?: AgentLayoutFn } = {},
+): Promise<{ fixture: ComponentFixture<T>; bridge: AngflowAgentBridge; errors: Array<{ err: unknown; method?: string }> }> {
+  const errors: Array<{ err: unknown; method?: string }> = [];
+  TestBed.resetTestingModule();
+  TestBed.configureTestingModule({
+    imports: [host],
+    providers: [
+      provideZonelessChangeDetection(),
+      provideAgentBridge({
+        transports: opts.transports ?? [],
+        layout: opts.layout,
+        onError: (err, ctx) => errors.push({ err, method: ctx.kind === 'dispatch' ? ctx.method : undefined }),
+      }),
+    ],
+  });
+  const fixture = TestBed.createComponent(host);
+  fixture.autoDetectChanges();
+  await fixture.whenStable();
+  return { fixture, bridge: TestBed.inject(AngflowAgentBridge), errors };
+}
+
+const notApplied = (errors: Array<{ err: unknown; method?: string }>) =>
+  errors.filter((e) => String((e.err as Error).message).includes('the host did not apply the changes'));
+
+describe('bridge on a controlled host that applies the changes', () => {
+  beforeEach(stubDomGlobals);
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('add_node, update_node_data, apply_changes, group_nodes and undo land in the host signal, with no applied key', async () => {
+    const { fixture, bridge, errors } = await mountBridgeHost(ControlledBridgeHost);
+    const host = fixture.componentInstance;
+
+    const added = await bridge.callTool('add_node', { node: { id: 'c', position: { x: 0, y: 200 }, data: {} } });
+    expect(added).toMatchObject({ id: 'c' });
+    expect(added).not.toHaveProperty('applied');
+    expect(host.nodes().map((n) => n.id)).toEqual(['a', 'b', 'c']);
+
+    const patched = await bridge.callTool('update_node_data', { id: 'a', dataPatch: { label: 'A2' } });
+    expect(patched).not.toHaveProperty('applied');
+    expect(host.nodes().find((n) => n.id === 'a')!.data).toEqual({ label: 'A2' });
+
+    const batch = await bridge.callTool('apply_changes', {
+      ops: [
+        { op: 'add_node', node: { id: 'd', position: { x: 300, y: 300 }, data: {} } },
+        { op: 'update_node', id: 'd', patch: { hidden: true } },
+        { op: 'add_edge', edge: { id: 'cd', source: 'c', target: 'd' } },
+        { op: 'delete_elements', nodeIds: ['b'] },
+      ],
+    });
+    expect(batch).not.toHaveProperty('applied');
+    expect(host.nodes().map((n) => n.id)).toEqual(['a', 'c', 'd']);
+    expect(host.nodes().find((n) => n.id === 'd')!.hidden).toBe(true);
+    expect(host.edges().map((e) => e.id)).toEqual(['cd']); // ab cascaded with b
+
+    const grouped = (await bridge.callTool('group_nodes', { nodeIds: ['a', 'c'], groupId: 'g' })) as Record<string, unknown>;
+    expect(grouped).toEqual({ groupId: 'g' });
+    expect(host.nodes().find((n) => n.id === 'g')!.type).toBe('group');
+    expect(host.nodes().filter((n) => n.parentId === 'g').map((n) => n.id)).toEqual(['a', 'c']);
+
+    const undone = await bridge.callTool('undo');
+    expect(undone).toEqual({ undone: 1, canUndo: true, canRedo: true });
+    expect(host.nodes().map((n) => n.id)).toEqual(['a', 'c', 'd']);
+    expect(host.nodes().some((n) => n.parentId === 'g')).toBe(false);
+
+    expect(notApplied(errors)).toEqual([]);
+  });
+});
+
+describe('bridge on a controlled host that never applies the changes', () => {
+  beforeEach(stubDomGlobals);
+  afterEach(() => vi.unstubAllGlobals());
+
+  const layout: AgentLayoutFn = (nodes) => Object.fromEntries(nodes.map((n, i) => [n.id, { x: i * 500, y: 77 }]));
+
+  it('each call resolves with applied: false in its result shape and reports onError once', async () => {
+    const { fixture, bridge, errors } = await mountBridgeHost(ControlledBridgeHost, { layout });
+    const host = fixture.componentInstance;
+    host.apply = false;
+    const seeded = host.nodes();
+
+    const calls: Array<[string, Record<string, unknown>, unknown]> = [
+      ['add_node', { node: { id: 'c', position: { x: 0, y: 0 }, data: {} } }, expect.objectContaining({ id: 'c', applied: false })],
+      ['add_nodes', { nodes: [{ id: 'd', position: { x: 0, y: 0 }, data: {} }] }, { items: [expect.objectContaining({ id: 'd' })], applied: false }],
+      ['add_edge', { edge: { id: 'ba', source: 'b', target: 'a' } }, expect.objectContaining({ id: 'ba', applied: false })],
+      ['update_node_data', { id: 'a', dataPatch: { label: 'x' } }, expect.objectContaining({ id: 'a', data: { label: 'x' }, applied: false })],
+      ['set_nodes', { nodes: [{ id: 'z', position: { x: 0, y: 0 }, data: {} }] }, { applied: false }],
+      [
+        'apply_changes',
+        { ops: [{ op: 'add_node', node: { id: 'e', position: { x: 0, y: 0 }, data: {} } }, { op: 'delete_elements', nodeIds: ['b'] }] },
+        { results: [expect.objectContaining({ ok: true }), expect.objectContaining({ ok: true })], applied: false },
+      ],
+      ['group_nodes', { nodeIds: ['a', 'b'], groupId: 'g' }, { groupId: 'g', applied: false }],
+      ['set_group_collapsed', { groupId: 'a', collapsed: true }, { groupId: 'a', collapsed: true, applied: false }],
+      ['select_nodes', { nodeIds: ['a'] }, { selectedNodeIds: [], applied: false }],
+      ['delete_elements', { nodeIds: ['a'] }, { deletedNodeIds: ['a'], deletedEdgeIds: ['ab'], applied: false }],
+      ['layout_nodes', { fitView: false }, { positions: { a: { x: 0, y: 77 }, b: { x: 500, y: 77 } }, fit: null, applied: false }],
+    ];
+    for (const [method, params, expected] of calls) {
+      const before = notApplied(errors).length;
+      const result = await bridge.callTool(method, params);
+      expect(result, method).toEqual(expected);
+      expect(notApplied(errors).length - before, method).toBe(1);
+      expect(notApplied(errors).at(-1)!.method, method).toBe(method);
+    }
+    // Nothing landed: the host array and the store's items are the seeded ones.
+    expect(host.nodes()).toBe(seeded);
+    const stored = host.flow!.getStoreGraph().nodes;
+    expect(stored).toHaveLength(seeded.length);
+    stored.forEach((n, i) => expect(n).toBe(seeded[i]));
+  });
+
+  it('an undo the host does not apply resolves with applied: false', async () => {
+    const { fixture, bridge, errors } = await mountBridgeHost(ControlledBridgeHost);
+    const host = fixture.componentInstance;
+    await bridge.callTool('add_node', { node: { id: 'c', position: { x: 0, y: 0 }, data: {} } });
+    expect(host.nodes().map((n) => n.id)).toEqual(['a', 'b', 'c']);
+
+    host.apply = false;
+    const undone = await bridge.callTool('undo');
+    expect(undone).toEqual({ undone: 1, canUndo: false, canRedo: true, applied: false });
+    expect(notApplied(errors)).toHaveLength(1);
+    expect(host.nodes().map((n) => n.id)).toEqual(['a', 'b', 'c']);
+  });
+});
+
+describe('bridge on an uncontrolled ([defaultNodes]) host', () => {
+  beforeEach(stubDomGlobals);
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('add_node, update_node_data, apply_changes, group_nodes and undo land in the store, with no applied key', async () => {
+    const { fixture, bridge, errors } = await mountBridgeHost(UncontrolledBridgeHost);
+    const flow = fixture.componentInstance.flow!;
+
+    expect(await bridge.callTool('add_node', { node: { id: 'c', position: { x: 0, y: 200 }, data: {} } })).not.toHaveProperty('applied');
+    expect(flow.getNodes().map((n) => n.id)).toEqual(['a', 'b', 'c']);
+    await bridge.callTool('update_node_data', { id: 'a', dataPatch: { label: 'A2' } });
+    expect(flow.getNode('a')!.data).toEqual({ label: 'A2' });
+    const batch = await bridge.callTool('apply_changes', {
+      ops: [
+        { op: 'add_node', node: { id: 'd', position: { x: 0, y: 0 }, data: {} } },
+        { op: 'delete_elements', nodeIds: ['b'] },
+      ],
+    });
+    expect(batch).not.toHaveProperty('applied');
+    expect(flow.getNodes().map((n) => n.id)).toEqual(['a', 'c', 'd']);
+    expect(flow.getEdges()).toEqual([]);
+    expect(await bridge.callTool('group_nodes', { nodeIds: ['a'], groupId: 'g' })).toEqual({ groupId: 'g' });
+    expect(flow.getNode('a')!.parentId).toBe('g');
+    await bridge.callTool('undo');
+    expect(flow.getNode('g')).toBeUndefined();
+    expect(flow.getNode('a')!.parentId).toBeUndefined();
+    expect(notApplied(errors)).toEqual([]);
+  });
+
+  it('after settling on an attached flow, flow.state arrives before flow.history', async () => {
+    const transport = new CapturingTransport();
+    const { bridge } = await mountBridgeHost(UncontrolledBridgeHost, { transports: [transport] });
+    expect(bridge.registeredFlows()).toEqual(['host']);
+    await new Promise<void>((r) => setTimeout(r, 0));
+    transport.events.length = 0;
+
+    await transport.call('add_node', { node: { id: 'c', position: { x: 0, y: 0 }, data: {} } });
+    const order = transport.events.filter((e) => 'event' in e).map((e) => (e as { event: string }).event);
+    expect(order).toEqual(['flow.state', 'flow.history']);
+  });
+
+  it('whenSettled with nothing changed resolves after exactly one render', async () => {
+    const { fixture } = await mountBridgeHost(UncontrolledBridgeHost);
+    let renders = 0;
+    afterEveryRender(() => renders++, { injector: TestBed.inject(Injector) });
+    await fixture.whenStable();
+    renders = 0;
+    await fixture.componentInstance.flow!.whenSettled();
+    expect(renders).toBe(1);
+  });
+
+  it('whenSettled resolves when the flow is destroyed while it waits, and after it is detached', async () => {
+    const { fixture } = await mountBridgeHost(UncontrolledBridgeHost);
+    const flow = fixture.componentInstance.flow!;
+    const pending = flow.whenSettled();
+    fixture.destroy();
+    await expect(pending).resolves.toBeUndefined();
+    // Detached: no DOM node, so one microtask.
+    await expect(flow.whenSettled()).resolves.toBeUndefined();
+  });
+});
+
+describe('bridge draft semantics', () => {
+  let bridge: AngflowAgentBridge;
+  let transport: CapturingTransport;
+  let newFlow: () => NgFlowService;
+  let flow: NgFlowService;
+  let store: FlowStore;
+  let nodeChanges: NodeChange<Node>[][];
+
+  async function flushEffects(): Promise<void> {
+    TestBed.tick();
+    await new Promise<void>((r) => queueMicrotask(r));
+  }
+
+  beforeEach(() => {
+    transport = new CapturingTransport();
+    ({ bridge, newFlow } = setup([transport]));
+    flow = newFlow();
+    store = (flow as unknown as { store: FlowStore }).store;
+    nodeChanges = [];
+    store.onNodesChange = (cs) => nodeChanges.push(cs.toArray());
+    bridge.register('f', flow);
+  });
+
+  it('without a mounted <ng-flow>, flow.history arrives before flow.state', async () => {
+    await flushEffects();
+    transport.events.length = 0;
+    await transport.call('add_node', { node: makeNode('a') });
+    await flushEffects();
+    const order = transport.events.filter((e) => 'event' in e).map((e) => (e as { event: string }).event);
+    expect(order).toEqual(['flow.history', 'flow.state']);
+  });
+
+  it('whenSettled on a bare store (no flow attached) resolves after a microtask', async () => {
+    flow.setNodes([makeNode('a')]);
+    await expect(flow.whenSettled()).resolves.toBeUndefined();
+    expect(flow.getNode('a')).toBeTruthy(); // the queue was flushed
+  });
+
+  it('a failing apply_changes emits no (nodesChange), no flow.state, and leaves the store arrays identical', async () => {
+    flow.setNodes([makeNode('a'), makeNode('b')]);
+    await flushed();
+    await flushEffects();
+    const before = flow.getStoreGraph();
+    nodeChanges.length = 0;
+    transport.events.length = 0;
+
+    const res = await transport.call('apply_changes', {
+      ops: [
+        { op: 'update_node', id: 'a', patch: { hidden: true } },
+        { op: 'delete_elements', nodeIds: ['b'] },
+        { op: 'update_node', id: 'ghost', patch: {} },
+      ],
+    });
+    await flushEffects();
+    expect((res as { error: { data?: { failedIndex?: number } } }).error.data?.failedIndex).toBe(2);
+    expect(nodeChanges).toEqual([]);
+    expect(transport.events.filter((e) => 'event' in e && e.event === 'flow.state')).toEqual([]);
+    expect(flow.getStoreGraph().nodes).toBe(before.nodes);
+    expect(flow.getStoreGraph().edges).toBe(before.edges);
+  });
+
+  it('detects a duplicate id within one op and across ops on the draft', async () => {
+    const within = await transport.call('apply_changes', {
+      ops: [{ op: 'add_nodes', nodes: [makeNode('x'), makeNode('x')] }],
+    });
+    expect((within as { error: { message: string; data?: { failedIndex?: number } } }).error).toMatchObject({
+      message: expect.stringContaining('duplicate node id "x"'),
+      data: { failedIndex: 0 },
+    });
+    const across = await transport.call('apply_changes', {
+      ops: [
+        { op: 'add_edge', edge: { id: 'e', source: 'p', target: 'q' } },
+        { op: 'add_edges', edges: [{ id: 'e', source: 'q', target: 'p' }] },
+      ],
+    });
+    expect((across as { error: { message: string; data?: { failedIndex?: number } } }).error).toMatchObject({
+      message: expect.stringContaining('edge with id "e" already exists'),
+      data: { failedIndex: 1 },
+    });
+    // An id deleted earlier in the batch is free again.
+    flow.setNodes([makeNode('r')]);
+    await flushed();
+    const reuse = await transport.call('apply_changes', {
+      ops: [{ op: 'delete_elements', nodeIds: ['r'] }, { op: 'add_node', node: makeNode('r', { data: { v: 2 } }) }],
+    });
+    expect('result' in reuse).toBe(true);
+    expect(flow.getNode('r')!.data).toEqual({ v: 2 });
+    expect(flow.getNodes().map((n) => n.id)).toEqual(['r']);
+  });
+
+  it('the delete op cascades over the draft, including a parent set by an earlier op', async () => {
+    flow.setNodes([makeNode('p'), makeNode('c'), makeNode('keep')]);
+    await flushed();
+    const res = await transport.call('apply_changes', {
+      ops: [
+        { op: 'update_node', id: 'c', patch: { parentId: 'p' } },
+        { op: 'delete_elements', nodeIds: ['p'] },
+      ],
+    });
+    const results = (res as { result: { results: { value: unknown }[] } }).result.results;
+    expect(results[1].value).toEqual({ deletedNodeIds: ['p', 'c'], deletedEdgeIds: [] });
+    expect(flow.getNodes().map((n) => n.id)).toEqual(['keep']);
+  });
+
+  it('a whole batch commits as one changeset; its select ops arrive as replace changes', async () => {
+    flow.setNodes([makeNode('a'), makeNode('b')]);
+    await flushed();
+    nodeChanges.length = 0;
+    await transport.call('apply_changes', {
+      ops: [
+        { op: 'update_node_data', id: 'a', dataPatch: { v: 1 } },
+        { op: 'select_nodes', nodeIds: ['b'] },
+      ],
+    });
+    expect(nodeChanges).toHaveLength(1);
+    expect(nodeChanges[0].map((c) => [c.type, (c as { id: string }).id])).toEqual([
+      ['replace', 'a'],
+      ['replace', 'b'],
+    ]);
+    expect(flow.getNode('b')!.selected).toBe(true);
+  });
+
+  it('an undo of one node change emits only that node\'s change', async () => {
+    flow.setNodes([makeNode('a'), makeNode('b'), makeNode('c')]);
+    await flushed();
+    await transport.call('update_node', { id: 'b', patch: { hidden: true } });
+    nodeChanges.length = 0;
+    await transport.call('undo');
+    expect(nodeChanges).toEqual([[{ type: 'replace', id: 'b', item: expect.objectContaining({ id: 'b' }) }]]);
+    expect(flow.getNode('b')!.hidden).toBeUndefined();
+  });
+
+  it('a tool call lands writes queued before it instead of folding over them', async () => {
+    flow.setNodes([makeNode('a'), makeNode('b', { position: { x: 200, y: 0 } })]);
+    await flushed();
+    flow.updateNode('a', { position: { x: 100, y: 0 } }); // queued, not flushed
+    await transport.call('update_node_data', { id: 'b', dataPatch: { v: 1 } });
+    expect(flow.getNode('a')!.position).toEqual({ x: 100, y: 0 });
+    expect(flow.getNode('b')!.data).toEqual({ v: 1 });
+  });
+
+  it('group_nodes plans from the lookup after the queued writes landed', async () => {
+    flow.setNodes([makeNode('a'), makeNode('b', { position: { x: 200, y: 0 } })]);
+    await flushed();
+    flow.updateNode('a', { position: { x: 100, y: 0 } }); // queued, not flushed
+    await transport.call('group_nodes', { nodeIds: ['a', 'b'], groupId: 'g' });
+
+    const reference = newFlow();
+    reference.setNodes([makeNode('a', { position: { x: 100, y: 0 } }), makeNode('b', { position: { x: 200, y: 0 } })]);
+    await flushed();
+    await reference.groupNodes(['a', 'b'], { groupId: 'g' });
+    await flushed();
+    expect(flow.getNode('g')!.position).toEqual(reference.getNode('g')!.position);
+    expect(flow.getNode('a')!.position).toEqual(reference.getNode('a')!.position);
+  });
+
+  it('a non-string label (a TemplateRef, say) is sent to the agent as null', async () => {
+    const templateLike = { createEmbeddedView: () => null } as unknown as string;
+    flow.setNodes([makeNode('a'), makeNode('b')]);
+    flow.setEdges([
+      { id: 'rich', source: 'a', target: 'b', label: templateLike },
+      { id: 'plain', source: 'b', target: 'a', label: 'text' },
+    ]);
+    await flushed();
+    const edge = await bridge.callTool('get_edge', { id: 'rich' });
+    expect(edge).toEqual({ id: 'rich', source: 'a', target: 'b', label: null });
+    expect(await bridge.callTool('get_edges')).toEqual([
+      { id: 'rich', source: 'a', target: 'b', label: null },
+      { id: 'plain', source: 'b', target: 'a', label: 'text' },
+    ]);
+    const state = (await bridge.callTool('get_state')) as { edges: Edge[] };
+    expect(state.edges.map((e) => e.label)).toEqual([null, 'text']);
+    expect(flow.getEdge('rich')!.label).toBe(templateLike); // the store keeps it
+
+    await flushEffects();
+    const lastState = transport.events.filter((e) => 'event' in e && e.event === 'flow.state').at(-1) as unknown as { params: { edges: Edge[] } };
+    expect(lastState.params.edges.map((e) => e.label)).toEqual([null, 'text']);
+  });
+});
+
+describe('layout_nodes settles before it fits', () => {
+  it('runs the fit only after whenSettled has resolved', async () => {
+    const layout: AgentLayoutFn = (nodes) => Object.fromEntries(nodes.map((n, i) => [n.id, { x: i * 100, y: 0 }]));
+    const { bridge, newFlow } = setupWithLayout(layout);
+    const flow = newFlow();
+    flow.setNodes([makeNode('a', { width: 10, height: 10 }), makeNode('b', { width: 10, height: 10 })]);
+    await flushed();
+    withPanZoom(flow);
+    bridge.register('f', flow);
+
+    const order: string[] = [];
+    const settle = flow.whenSettled.bind(flow);
+    vi.spyOn(flow, 'whenSettled').mockImplementation(async () => {
+      order.push('settle:start');
+      await settle();
+      order.push('settle:end');
+    });
+    vi.spyOn(flow, 'fitView').mockImplementation(async () => {
+      order.push(`fit:${flow.getNode('b')!.position.x}`);
+      return true;
+    });
+    const res = (await bridge.callTool('layout_nodes', {})) as { positions: Record<string, unknown>; fit: unknown };
+    expect(res.positions).toEqual({ a: { x: 0, y: 0 }, b: { x: 100, y: 0 } });
+    expect(order).toEqual(['settle:start', 'settle:end', 'fit:100']);
   });
 });
