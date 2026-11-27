@@ -50,7 +50,7 @@ const p = state.to;                               // after   (state.pointer stay
 
 // 6. Fits resolve boolean
 const { zoom, clamped } = await flow.fitView();  // before
-const ended = await flow.fitView(); const zoom = flow.getZoom();   // after (false = interrupted / not ready)
+const ended = await flow.fitView(); const zoom = flow.getZoom();   // after (false = interrupted; it waits while nodes are unmeasured, see E2a-1 item 9)
 
 // 7. Fit padding: numbers are pixels now, default '5%'
 flow.fitView({ padding: 0.1 });    // before: ≈4.5% per side. After: 0px
@@ -327,9 +327,13 @@ Part 1: store semantics. angflow now ports React Flow 13's store: a flow is cont
   - Verify: `npx vitest run src/lib/services/flow-store.controlled.spec.ts`; the connect specs for `connectExtended`.
 - **9. `fitView` is queued until the nodes are measured (an empty flow waits).**
   - Search: `\.fitView\(` (especially `await ...fitView(`) and the Controls fit button.
-  - Before → after: `await flow.fitView()` on an empty or unmeasured flow now waits for nodes, as in React, instead of resolving `false` at once. Guard with a node count, or do not await: `if (flow.getNodes().length) await flow.fitView();`.
-  - Edge cases: a `fitView` before `panZoom` exists resolves once it is set (React's promise hangs: deviation, below). The agent `fit_view` tool and the `layout_nodes` fit never hang: on an empty or detached flow they return the no-op result (`zoom: NaN`, `ended: false`).
-  - Verify: `npx vitest run src/lib/services/ng-flow.service.fit.spec.ts`.
+  - Before → after: `await flow.fitView()` on an empty or unmeasured flow now waits for nodes, as in React. Before, it ran at once: on a mounted empty flow it resolved `true` (there was nothing to fit), and without pan/zoom it resolved `false`. Guard with a node count, or do not await: `if (flow.getNodes().length) await flow.fitView();`.
+  - Edge cases:
+    - A `fitView` before `panZoom` exists resolves once it is set (React's promise hangs: deviation, below).
+    - It stays pending while any node that is not `hidden` is unmeasured, as in React. A node that never renders (off-screen under `onlyRenderVisibleElements`) keeps `await flow.fitView()` pending until some other measurement drains it, so don't await it on a path that must finish.
+    - Children of a collapsed group don't count: they are never rendered, so the fit runs without them (angflow-only; React has no collapse). This also unblocks the Controls fit button and `[fitView]` on a flow with collapsed groups.
+    - The agent `fit_view` tool and the `layout_nodes` fit never hang: on an empty or detached flow they return the no-op result (`zoom: NaN`, `ended: false`), and they wait at most two animation frames for unmeasured nodes, then fit the measured ones.
+  - Verify: `npx vitest run src/lib/services/ng-flow.service.fit.spec.ts` (describe "collapsed groups (angflow-only)"); `npx vitest run src/lib/agent/agent-bridge.spec.ts -t "never measured"`.
 - **10. `updateNodeInternals` is deferred to the next animation frame.**
   - Search: `updateNodeInternals\(`.
   - Before → after: `flow.updateNodeInternals(id); read(handleBounds)` → read after a frame (`await new Promise(requestAnimationFrame)`) or in the `(nodesChange)` `dimensions` change. Elements are collected synchronously with `.xy-flow__node[data-id="..."]` (no more clash with edge ids); measuring happens in `requestAnimationFrame` (synchronously where it does not exist). It no longer swaps `store.nodes()`: it bumps `version` and emits the `dimensions` changes, so read the lookup with `version()` or `NgFlowService.selectInternalNode(s)` rather than `store.nodes()` as a "measured" signal.

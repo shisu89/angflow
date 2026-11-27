@@ -571,7 +571,7 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
     // Only drain the queue once panZoom exists — otherwise resolveFitView()
     // no-ops against a null panZoom and we would silently lose the request.
     // setPanZoom() drains the queue when panZoom is created later.
-    if (this.fitViewQueued() && nodesInitialized && this.panZoom()) {
+    if (this.fitViewQueued() && this.panZoom() && this.fitViewReady()) {
       this.resolveFitView();
       this.fitViewQueued.set(false);
       this.fitViewOptions.set(undefined);
@@ -952,16 +952,12 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
   }
 
   /**
-   * Fit the viewport to the nodes. Overlapping calls share one promise (as upstream
-   * React's store): a fit superseded by a later fit doesn't settle on its own
-   * interruption, every caller receives the last fit's result. Non-fit viewport calls
-   * still interrupt it and settle it with `false`.
-   */
-  /**
    * Queue a fit until the nodes are measured (what `NgFlowService.fitView` calls).
    * Overlapping calls share one promise and the last options win. The fit runs when
    * `setNodes`, `updateNodeInternals`, `setPanZoom` or the queue's no-change frame drains
-   * `fitViewQueued`. On an empty flow it stays pending, as in React.
+   * `fitViewQueued`; `setNodes` and `setPanZoom` drain only once {@link fitViewReady}.
+   * On an empty flow, or while a node that isn't hidden or collapsed away is unmeasured,
+   * it stays pending, as in React.
    * Ported from packages/react/src/hooks/useReactFlow.ts:295-305.
    */
   queueFitView(options?: FitViewOptionsBase<NodeType>): Promise<boolean> {
@@ -973,6 +969,13 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
     return resolver.promise;
   }
 
+  /**
+   * Fit the viewport to the nodes now, over whatever is measured (not queued). Overlapping
+   * calls share one promise (as upstream React's store): a fit superseded by a later fit
+   * doesn't settle on its own interruption, every caller receives the last fit's result.
+   * Non-fit viewport calls still interrupt it and settle it with `false`. Resolves `false`
+   * at once without pan/zoom.
+   */
   fitView(options?: FitViewOptionsBase<NodeType>): Promise<boolean> {
     const pz = this.panZoom();
     if (!pz) return Promise.resolve(false);
@@ -1015,6 +1018,38 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
   }
 
   /**
+   * @internal Whether a queued fit may drain on `setNodes` / `setPanZoom`: `nodesInitialized`
+   * (every node measured or `hidden`, as in React), or every unmeasured node sits inside a
+   * collapsed group. The collapse exception is angflow-only: collapsed descendants are never
+   * rendered, so they are never measured, and they are not `hidden`, so `nodesInitialized`
+   * alone would keep the fit pending forever. `nodesInitialized` itself keeps React's meaning.
+   */
+  fitViewReady(): boolean {
+    if (this.nodesInitialized()) return true;
+    // As adoptUserNodes: an empty flow is not initialised, so the fit waits for nodes.
+    if (this.nodeLookup.size === 0) return false;
+    let collapsedAway: Set<string> | null = null;
+    for (const node of this.nodeLookup.values()) {
+      if (node.hidden || (node.measured?.width !== undefined && node.measured?.height !== undefined)) continue;
+      collapsedAway ??= getCollapsedHiddenIds(this.nodeLookup);
+      if (!collapsedAway.has(node.id)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * @internal Run a queued fit now, over the measured nodes, and clear the queue flag (the agent
+   * bridge's bounded wait, `NgFlowService.fitViewBounded`). It settles the shared `fitView`
+   * promise. A no-op when no fit is queued or there is no pan/zoom.
+   */
+  drainQueuedFit(): void {
+    if (!this.fitViewQueued() || !this.panZoom()) return;
+    this.resolveFitView();
+    this.fitViewQueued.set(false);
+    this.fitViewOptions.set(undefined);
+  }
+
+  /**
    * Set the panZoom instance and drain any fitView queued before it existed.
    * Init order is setNodes (ngOnInit) → panZoom (ngAfterViewInit); a flow whose
    * nodes carry explicit dimensions reports nodesInitialized on that first
@@ -1023,7 +1058,7 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
    */
   setPanZoom(panZoom: PanZoomInstance | null): void {
     this.panZoom.set(panZoom);
-    if (panZoom && this.fitViewQueued() && this.nodesInitialized()) {
+    if (panZoom && this.fitViewQueued() && this.fitViewReady()) {
       this.resolveFitView();
       this.fitViewQueued.set(false);
       this.fitViewOptions.set(undefined);

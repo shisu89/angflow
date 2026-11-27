@@ -130,6 +130,68 @@ describe('NgFlowService fitView / updateNodeInternals (queued)', () => {
       expect(setViewport).not.toHaveBeenCalled();
     });
 
+    describe('collapsed groups (angflow-only)', () => {
+      // A collapsed group's descendants are never rendered, so never measured. They are not
+      // `hidden` either, so nodesInitialized stays false; the drain must not wait for them.
+      const collapsedGroup = (): Node[] => [
+        { id: 'g', type: 'group', collapsed: true, position: { x: 0, y: 0 }, data: {}, measured: { width: 200, height: 40 } },
+        { id: 'c', parentId: 'g', position: { x: 10, y: 10 }, data: {} },
+      ];
+      const drain = async () => {
+        for (let i = 0; i < 3; i++) {
+          await flushed();
+          runFrames();
+          await flushed();
+        }
+      };
+
+      it('children of a collapsed group that were never measured do not keep it pending', async () => {
+        seedUncontrolled(store, collapsedGroup(), []);
+        expect(store.nodesInitialized()).toBe(false);
+        const fit = service.fitView();
+        await drain();
+        expect(await peek(fit)).toBe(true);
+        expect(setViewport).toHaveBeenCalledTimes(1);
+      });
+
+      it('in a controlled flow it resolves after the no-change frame', async () => {
+        store.setNodes(collapsedGroup());
+        const fit = service.fitView();
+        await flushed();
+        expect(await peek(fit)).toBe(PENDING);
+        expect(frames).toHaveLength(1);
+        runFrames();
+        expect(await fit).toBe(true);
+      });
+
+      it('before panZoom exists it resolves once setPanZoom runs', async () => {
+        const pz = store.panZoom();
+        store.panZoom.set(null);
+        seedUncontrolled(store, collapsedGroup(), []);
+        const fit = service.fitView();
+        await drain();
+        expect(await peek(fit)).toBe(PENDING);
+        store.setPanZoom(pz);
+        await drain();
+        expect(await peek(fit)).toBe(true);
+      });
+
+      it('an unmeasured node outside the collapsed group still keeps it pending (React parity)', async () => {
+        seedUncontrolled(store, [...collapsedGroup(), unmeasured('x')], []);
+        const fit = service.fitView();
+        await drain();
+        expect(await peek(fit)).toBe(PENDING);
+        expect(setViewport).not.toHaveBeenCalled();
+      });
+
+      it('the children of an expanded group still keep it pending until measured (React parity)', async () => {
+        seedUncontrolled(store, collapsedGroup().map((n) => (n.id === 'g' ? { ...n, collapsed: false } : n)), []);
+        const fit = service.fitView();
+        await drain();
+        expect(await peek(fit)).toBe(PENDING);
+      });
+    });
+
     it('is queued, not immediate: nothing is fitted synchronously', () => {
       seedUncontrolled(store, [measured('a')]);
       const immediate = vi.spyOn(store, 'fitView');
@@ -212,6 +274,15 @@ describe('NgFlowService fitView / updateNodeInternals (queued)', () => {
 
       runFrames();
       expect(store.nodeLookup.get('a')?.internals.handleBounds?.source).toHaveLength(1);
+    });
+
+    it('a frame that runs after the service is destroyed measures nothing', () => {
+      domNode.innerHTML = '<div class="xy-flow__node" data-id="a"></div>';
+      service.updateNodeInternals('a');
+      expect(frames).toHaveLength(1);
+      TestBed.resetTestingModule();
+      runFrames();
+      expect(spy).not.toHaveBeenCalled();
     });
 
     it('runs synchronously when requestAnimationFrame is unavailable', () => {

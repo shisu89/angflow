@@ -68,6 +68,19 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
   private destroyRef = inject(DestroyRef);
   private readonly injector = inject(Injector);
   private readonly doc = inject(DOCUMENT, { optional: true });
+  /** Pending `updateNodeInternals` frames, cancelled on destroy. */
+  private readonly internalsFrames = new Set<number>();
+  private destroyed = false;
+
+  constructor() {
+    this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
+      if (typeof cancelAnimationFrame === 'function') {
+        for (const id of this.internalsFrames) cancelAnimationFrame(id);
+      }
+      this.internalsFrames.clear();
+    });
+  }
 
   // ── Reactive signal properties ────────────────────────────────────────
   // Read-only signals for reactive state access in templates and computed signals.
@@ -123,13 +136,48 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
   /**
    * Zoom and pan so all nodes (or `options.nodes`) fit in the canvas.
    * Respects `minZoom`, `maxZoom`, and `padding`.
-   * Resolves `true` when the fit ran to the end or there was nothing to fit, and `false` when a user
-   * gesture or another viewport call interrupted it, or pan/zoom isn't initialised.
-   * Queued until the nodes are measured, as in React: on an empty flow the promise stays pending.
+   * Resolves `true` when the fit ran to the end or there was nothing to fit once it ran (for example
+   * `options.nodes` matched no measured node), and `false` when a user gesture or another viewport
+   * call interrupted it, or the flow was destroyed first.
+   *
+   * Queued until the nodes are measured, as in React, so it can stay pending:
+   * - on an empty flow, until nodes arrive;
+   * - while a node that isn't `hidden` is unmeasured, until it is measured. A node that never renders
+   *   (off-screen under `onlyRenderVisibleElements`) keeps it pending unless another measurement
+   *   drains it. Children of a collapsed group don't count (angflow-only: they are never rendered);
+   * - before pan/zoom exists, until `<ng-flow>` sets it up (React's promise hangs there).
+   *
+   * Don't `await` it on a path that must finish (guard with a node count, or don't await).
    * Overlapping `fitView` calls share one promise, which settles with the last fit's result (last options win).
    */
   fitView(options?: FitViewOptionsBase<NodeType>): Promise<boolean> {
     return this.store.queueFitView(options);
+  }
+
+  /**
+   * @internal Agent bridge: {@link fitView} that can't stay pending. When the store can drain the
+   * queued fit (every node measured, `hidden`, or inside a collapsed group) it is exactly
+   * `fitView`. Otherwise the fit still waits for measurement, but only for two animation frames
+   * (the ResizeObserver reports a node rendered before the first frame by then, and that report
+   * drains the fit on its own); a fit still queued after that runs at once over the measured nodes.
+   * Nodes that never render (off-screen under `onlyRenderVisibleElements`) would otherwise keep
+   * it pending forever. Callers check {@link measureFitView} first, so there is something to fit.
+   */
+  fitViewBounded(options?: FitViewOptionsBase<NodeType>): Promise<boolean> {
+    const ready = this.store.fitViewReady();
+    const fit = this.fitView(options);
+    if (!ready) {
+      const drain = (): void => {
+        if (!this.destroyed) this.store.drainQueuedFit();
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => requestAnimationFrame(drain));
+      } else {
+        // After the queue's own flush microtask, queued above.
+        queueMicrotask(drain);
+      }
+    }
+    return fit;
   }
 
   /** Set the viewport to an absolute `{ x, y, zoom }`. Optionally animate (`duration`/`ease`/`interpolate`). Resolves `true` when the animation ran to the end and `false` when a user gesture or another viewport call interrupted it. */
@@ -1416,7 +1464,12 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     if (updates.size === 0) return;
     // Elements are collected now; the measurement runs next frame (React's useUpdateNodeInternals).
     if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => this.store.updateNodeInternals(updates));
+      // Guarded like the queue's frame: a frame that fires after destroy measures nothing.
+      const id: number = requestAnimationFrame(() => {
+        this.internalsFrames.delete(id);
+        if (!this.destroyed) this.store.updateNodeInternals(updates);
+      });
+      this.internalsFrames.add(id);
     } else {
       this.store.updateNodeInternals(updates);
     }

@@ -3481,3 +3481,79 @@ describe('layout_nodes settles before it fits', () => {
     expect(order).toEqual(['settle:start', 'settle:end', 'fit:100']);
   });
 });
+
+describe('bridge fits never wait on nodes that are never measured', () => {
+  const TIMED_OUT = 'timed out';
+  const within = <T>(p: Promise<T>, ms = 500): Promise<T | typeof TIMED_OUT> =>
+    Promise.race([p, new Promise<typeof TIMED_OUT>((r) => setTimeout(() => r(TIMED_OUT), ms))]);
+  const measuredNode = (id: string, x = 0): Node => makeNode(id, { position: { x, y: 0 }, measured: { width: 100, height: 50 } });
+
+  beforeEach(() => {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0));
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('fit_view resolves with a collapsed group whose children were never rendered', async () => {
+    const { bridge, newFlow } = setup();
+    const flow = newFlow();
+    bridge.register('main', flow);
+    flow.setNodes([
+      makeNode('g', { type: 'group', collapsed: true, measured: { width: 200, height: 40 } }),
+      makeNode('c', { parentId: 'g', position: { x: 10, y: 10 } }),
+    ]);
+    await flushed();
+    const setViewport = vi.fn().mockResolvedValue(true);
+    withPanZoom(flow, setViewport);
+    const res = await within(bridge.callTool('fit_view', {}));
+    expect(res).toMatchObject({ clamped: false, ended: true });
+    expect(setViewport).toHaveBeenCalledTimes(1);
+  });
+
+  it('fit_view resolves when a node is never measured (off-screen under onlyRenderVisibleElements), fitting the measured ones', async () => {
+    const { bridge, newFlow } = setup();
+    const flow = newFlow();
+    bridge.register('main', flow);
+    flow.setNodes([measuredNode('a'), makeNode('offscreen', { position: { x: 5000, y: 0 } })]);
+    await flushed();
+    const setViewport = vi.fn().mockResolvedValue(true);
+    withPanZoom(flow, setViewport);
+    const expected = flow.measureFitView({})!.zoom;
+    const res = await within(bridge.callTool('fit_view', {}));
+    expect(res).toEqual({ zoom: expected, clamped: false, ended: true });
+    expect(setViewport).toHaveBeenCalledTimes(1);
+  });
+
+  it('fit_view still waits for a node measured within the bounded wait, and includes it', async () => {
+    const { bridge, newFlow } = setup();
+    const flow = newFlow();
+    bridge.register('main', flow);
+    const store = (flow as unknown as { store: FlowStore }).store;
+    flow.setNodes([measuredNode('a'), makeNode('late', { position: { x: 400, y: 0 } })]);
+    await flushed();
+    const setViewport = vi.fn().mockResolvedValue(true);
+    withPanZoom(flow, setViewport);
+    const call = bridge.callTool('fit_view', {});
+    await flushed();
+    expect(setViewport).not.toHaveBeenCalled();
+    // The measurement arrives before the bounded wait ends, as a ResizeObserver report would.
+    flow.setNodes((nodes) => nodes.map((n) => (n.id === 'late' ? { ...n, measured: { width: 100, height: 50 } } : n)));
+    await flushed();
+    expect(store.fitViewQueued()).toBe(false);
+    expect(await within(call)).toMatchObject({ ended: true });
+    expect(setViewport).toHaveBeenCalledTimes(1);
+    const target = setViewport.mock.calls[0][0] as { x: number; zoom: number };
+    // Both nodes (0..500 wide) are in the fit, not just 'a'.
+    expect(target.zoom).toBeLessThan(flow.measureFitView({ nodes: [{ id: 'a' }] })!.zoom);
+  });
+
+  it('the layout_nodes fit resolves when a node is never measured', async () => {
+    const { bridge, newFlow } = setupWithLayout((nodes) => Object.fromEntries(nodes.map((n, i) => [n.id, { x: i * 300, y: 0 }])));
+    const flow = newFlow();
+    bridge.register('main', flow);
+    flow.setNodes([measuredNode('a'), makeNode('offscreen')]);
+    await flushed();
+    withPanZoom(flow);
+    const res = await within(bridge.callTool('layout_nodes', {}));
+    expect(res).toMatchObject({ fit: { clamped: false, ended: true } });
+  });
+});
