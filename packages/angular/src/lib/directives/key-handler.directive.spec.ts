@@ -12,6 +12,7 @@ import { KeyHandlerDirective } from './key-handler.directive';
 import { FlowStore } from '../services/flow-store.service';
 import { NgFlowService } from '../services/ng-flow.service';
 import type { Node, Edge } from '../types';
+import type { NodeChange } from '@angflow/system';
 import { seedUncontrolled } from '../testing/flow-test-helpers';
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
@@ -365,6 +366,31 @@ describe('KeyHandlerDirective arrow keys', () => {
     focusNode('n1');
     press('ArrowRight');
     expect(store.ariaLiveMessage()).toBe('Moved selected node right. New position, x: 5, y: 0');
+  });
+
+  it('runs node middleware: a middleware that blocks a node also blocks its keyboard move', () => {
+    store.setNodes([makeNode('n1', { selected: true }), makeNode('n2', { selected: true, position: { x: 50, y: 0 } })]);
+    const seen: NodeChange[][] = [];
+    store.nodesChangeMiddleware.set('block-n1', (changes) => {
+      seen.push(changes);
+      return changes.filter((c) => !('id' in c) || c.id !== 'n1');
+    });
+    press('ArrowRight');
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toEqual([
+      { id: 'n1', type: 'position', position: { x: 5, y: 0 }, dragging: false },
+      { id: 'n2', type: 'position', position: { x: 55, y: 0 }, dragging: false },
+    ]);
+    expect(store.nodes().find((n) => n.id === 'n1')!.position).toEqual({ x: 0, y: 0 });
+    expect(store.nodes().find((n) => n.id === 'n2')!.position).toEqual({ x: 55, y: 0 });
+  });
+
+  it('does not touch the drag flag (a keyboard nudge is not a pointer drag)', () => {
+    store.setNodes([makeNode('n1', { selected: true })]);
+    store.nodeDragging.set(true);
+    press('ArrowRight');
+    expect(store.nodeDragging()).toBe(true);
+    expect(pos('n1')).toEqual({ x: 5, y: 0 });
   });
 
   it('moves without announcing when no node is focused', () => {

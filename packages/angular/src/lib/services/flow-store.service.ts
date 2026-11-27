@@ -20,6 +20,9 @@ import {
   defaultAriaLabelConfig,
   Position,
   getNodesInside,
+  calculateNodePosition,
+  snapPosition,
+  type XYPosition,
   type NodeChange,
   type EdgeChange,
   type SelectionChange,
@@ -633,7 +636,7 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
     // Only a caller that actually knows the gesture state may touch the flag.
     // XYDrag always passes an explicit boolean (true per frame, false once at
     // drag end), so drag end still clears it. Programmatic movers — arrow-key
-    // nudges from the selection box, agent-driven position writes — omit it and
+    // nudges (moveSelectedNodes: a focused node or the selection box), agent-driven position writes — omit it and
     // must not clear a pointer drag that is still in flight.
     if (dragging !== undefined) this.nodeDragging.set(dragging);
     const isDragging = dragging ?? false;
@@ -698,6 +701,61 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
     }
 
     this.emitNodeChanges(changes);
+  }
+
+  /**
+   * Moves every selected, draggable node by `direction` (5px per step, the snap grid when
+   * snapping) times `factor`, through {@link updateNodePositions}, so node middleware runs as for
+   * a drag. Used by the arrow keys on a focused node and on the selection box. `dragging` is
+   * omitted, so the drag flag is untouched and each change carries `dragging: false`.
+   * Returns the new absolute position of each moved node (before middleware).
+   *
+   * Ported from packages/react/src/hooks/useMoveSelectedNodes.ts:15-64, including its in-place
+   * write of `position` / `internals.positionAbsolute` into the internal nodes (the drag items
+   * are the internal nodes, as XYDrag's are). The user nodes are never mutated.
+   */
+  moveSelectedNodes(direction: XYPosition, factor: number): Map<string, XYPosition> {
+    const nodesDraggable = this.nodesDraggable();
+    const snapToGrid = this.snapToGrid();
+    const snapGrid = this.snapGrid();
+    const nodeExtent = this.nodeExtent();
+    const nodeOrigin = this.nodeOrigin();
+    const onError = this.onError();
+    const nodeUpdates = new Map<string, InternalNodeBase<NodeType>>();
+    const moved = new Map<string, XYPosition>();
+
+    // By default a node moves 5px per press; with snapping the grid is the velocity.
+    const xVelo = snapToGrid ? snapGrid[0] : 5;
+    const yVelo = snapToGrid ? snapGrid[1] : 5;
+    const xDiff = direction.x * xVelo * factor;
+    const yDiff = direction.y * yVelo * factor;
+
+    for (const [, node] of this.nodeLookup) {
+      if (!(node.selected && (node.draggable || (nodesDraggable && typeof node.draggable === 'undefined')))) {
+        continue;
+      }
+      let nextPosition = {
+        x: node.internals.positionAbsolute.x + xDiff,
+        y: node.internals.positionAbsolute.y + yDiff,
+      };
+      if (snapToGrid) nextPosition = snapPosition(nextPosition, snapGrid);
+
+      const { position, positionAbsolute } = calculateNodePosition({
+        nodeId: node.id,
+        nextPosition,
+        nodeLookup: this.nodeLookup,
+        nodeExtent,
+        nodeOrigin,
+        onError,
+      });
+      node.position = position;
+      node.internals.positionAbsolute = positionAbsolute;
+      nodeUpdates.set(node.id, node);
+      moved.set(node.id, positionAbsolute);
+    }
+
+    if (nodeUpdates.size > 0) this.updateNodePositions(nodeUpdates);
+    return moved;
   }
 
   // ── Position tweening ───────────────────────────────────────────────────

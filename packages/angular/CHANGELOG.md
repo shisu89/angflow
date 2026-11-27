@@ -318,8 +318,8 @@ Part 1: store semantics. angflow now ports React Flow 13's store: a flow is cont
     }
     ```
     Returning `[]` from node middleware on a drag means nothing is emitted or applied.
-  - Edge cases: edge middleware ran on selection before; it does not now. In uncontrolled flows the edge queue applies and emits nothing.
-  - Verify: `npx vitest run src/lib/services/flow-store.controlled.spec.ts` (middleware scope).
+  - Edge cases: edge middleware ran on selection before; it does not now. In uncontrolled flows the edge queue applies and emits nothing. Arrow keys on a focused node and on the selection box share React's `useMoveSelectedNodes` path: one `{ id, type: 'position', position, dragging: false }` change per moved node (no `positionAbsolute`), through the node middleware, and the drag flag is left alone.
+  - Verify: `npx vitest run src/lib/services/flow-store.controlled.spec.ts` (middleware scope); `npx vitest run src/lib/directives/key-handler.directive.spec.ts` (arrow keys).
 - **8. Uncontrolled connect adds the edge; `(connect)` fires before the handle's `(onConnect)`.**
   - Search: `(connect)=` handlers that call `addEdge` on a flow with `[defaultEdges]`.
   - Before → after: remove that handler's `addEdge` (the store adds the edge, after merging `defaultEdgeOptions`; a duplicate is ignored silently, and no `(edgesChange)` is emitted for it). Controlled flows still add the edge in the host: `(connect)="edges = addEdge($event, edges)"`. Both the flow's `(connect)` and the handle's `(onConnect)` receive the merged params, in that order (before: the handle first).

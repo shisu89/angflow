@@ -8,10 +8,7 @@ import {
 } from '@angular/core';
 import {
   isInputDOMNode,
-  snapPosition,
-  calculateNodePosition,
   selectionChange,
-  positionChange,
   type NodeChange,
   type EdgeChange,
   type KeyCode,
@@ -202,36 +199,11 @@ export class KeyHandlerDirective implements OnInit, OnDestroy {
     if (!direction || selected.length === 0) return;
     event.preventDefault();
 
-    // A node moves 5px per press, the snap grid when snapping; Shift x4 (upstream).
-    const snapToGrid = this.store.snapToGrid();
-    const snapGrid = this.store.snapGrid();
-    const factor = event.shiftKey ? 4 : 1;
-    const dx = direction.x * (snapToGrid ? snapGrid[0] : 5) * factor;
-    const dy = direction.y * (snapToGrid ? snapGrid[1] : 5) * factor;
+    // React NodeWrapper onKeyDown → useMoveSelectedNodes: Shift moves x4, and the move goes
+    // through updateNodePositions, so node middleware sees it as it sees a drag.
+    const moved = this.store.moveSelectedNodes(direction, event.shiftKey ? 4 : 1);
     const focusedId = this.focusedNodeId();
-    let focusedAbsolute: XYPosition | undefined;
-
-    const changes: NodeChange[] = [];
-    for (const node of selected) {
-      const internal = this.store.nodeLookup.get(node.id);
-      if (!internal) continue;
-      let nextPosition = {
-        x: internal.internals.positionAbsolute.x + dx,
-        y: internal.internals.positionAbsolute.y + dy,
-      };
-      if (snapToGrid) nextPosition = snapPosition(nextPosition, snapGrid);
-      const { position, positionAbsolute } = calculateNodePosition({
-        nodeId: node.id,
-        nextPosition,
-        nodeLookup: this.store.nodeLookup,
-        nodeExtent: this.store.nodeExtent(),
-        nodeOrigin: this.store.nodeOrigin(),
-        onError: this.store.onError(),
-      });
-      changes.push({ ...positionChange(node.id, position), positionAbsolute });
-      if (node.id === focusedId) focusedAbsolute = positionAbsolute;
-    }
-    this.store.emitNodeChanges(changes);
+    const focusedAbsolute = focusedId !== null ? moved.get(focusedId) : undefined;
 
     if (focusedAbsolute) {
       this.store.ariaLiveMessage.set(

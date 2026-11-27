@@ -13,8 +13,6 @@ import {
   XYDrag,
   type XYDragInstance,
   type XYPosition,
-  calculateNodePosition,
-  snapPosition,
 } from '@angflow/system';
 import { FlowStore } from '../../services/flow-store.service';
 
@@ -164,63 +162,13 @@ export class SelectionBoxComponent {
   }
 
   /**
-   * Ports React's useMoveSelectedNodes: shift every selected & draggable node
-   * by a snap-grid-aware velocity, then push the batch through the same
-   * updateNodePositions path a drag uses.
-   *
-   * The `dragging` argument is deliberately omitted: this is a keyboard nudge,
-   * not a pointer gesture, so it must neither raise nor clear
-   * `FlowStore.nodeDragging` (an arrow press during a live drag would otherwise
-   * drop `gestureActive()` mid-drag).
+   * React's useMoveSelectedNodes, shared with the arrow keys on a focused node:
+   * `FlowStore.moveSelectedNodes` shifts every selected, draggable node and pushes the batch
+   * through the same updateNodePositions path a drag uses. It omits `dragging`, so a keyboard
+   * nudge neither raises nor clears `FlowStore.nodeDragging` (an arrow press during a live drag
+   * would otherwise drop `gestureActive()` mid-drag).
    */
   private moveSelectedNodes(direction: XYPosition, factor: number): void {
-    const store = this.store;
-    const snapToGrid = store.snapToGrid();
-    const snapGrid = store.snapGrid();
-    const nodeExtent = store.nodeExtent();
-    const nodeOrigin = store.nodeOrigin();
-    const nodesDraggable = store.nodesDraggable();
-    const onError = store.onError();
-    const nodeLookup = store.nodeLookup;
-
-    // By default a node moves 5px per press; snap grid overrides the velocity.
-    const xVelo = snapToGrid ? snapGrid[0] : 5;
-    const yVelo = snapToGrid ? snapGrid[1] : 5;
-    const xDiff = direction.x * xVelo * factor;
-    const yDiff = direction.y * yVelo * factor;
-
-    const nodeUpdates = new Map<string, unknown>();
-
-    for (const [, node] of nodeLookup) {
-      const userDraggable = node.draggable;
-      const isSelectedDraggable =
-        node.selected && (userDraggable || (nodesDraggable && typeof userDraggable === 'undefined'));
-      if (!isSelectedDraggable) continue;
-
-      let nextPosition = {
-        x: node.internals.positionAbsolute.x + xDiff,
-        y: node.internals.positionAbsolute.y + yDiff,
-      };
-      if (snapToGrid) {
-        nextPosition = snapPosition(nextPosition, snapGrid);
-      }
-
-      const { position, positionAbsolute } = calculateNodePosition({
-        nodeId: node.id,
-        nextPosition,
-        nodeLookup,
-        nodeExtent,
-        nodeOrigin,
-        onError,
-      });
-
-      node.position = position;
-      node.internals.positionAbsolute = positionAbsolute;
-      nodeUpdates.set(node.id, node);
-    }
-
-    if (nodeUpdates.size > 0) {
-      store.updateNodePositions(nodeUpdates as Map<string, never>);
-    }
+    this.store.moveSelectedNodes(direction, factor);
   }
 }
