@@ -5,6 +5,7 @@ import {
   panBy as panBySystem,
   updateNodeInternals as updateNodeInternalsSystem,
   updateConnectionLookup,
+  addEdge,
   handleExpandParent,
   fitViewport,
   getViewportForBounds,
@@ -359,8 +360,8 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
   onSelectionDragStop: ((event: MouseEvent, nodes: NodeType[]) => void) | null = null;
 
   // ── Change middleware maps ─────────────────────────────────────────
-  readonly nodesChangeMiddleware = new Map<string, (changes: NodeChange<NodeType>[]) => NodeChange<NodeType>[]>();
-  readonly edgesChangeMiddleware = new Map<string, (changes: EdgeChange<EdgeType>[]) => EdgeChange<EdgeType>[]>();
+  readonly nodesChangeMiddleware = new Map<string | symbol, (changes: NodeChange<NodeType>[]) => NodeChange<NodeType>[]>();
+  readonly edgesChangeMiddleware = new Map<string | symbol, (changes: EdgeChange<EdgeType>[]) => EdgeChange<EdgeType>[]>();
 
   // ── Batch queues (React BatchProvider) ─────────────────────────────
   /** @internal Queued node writes (React BatchProvider `nodeQueue`), flushed on a microtask. */
@@ -1121,6 +1122,23 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
   cancelConnection(): void {
     this.connectionIsClickPreview.set(false);
     this.rawConnection.set({ ...initialConnection });
+  }
+
+  /**
+   * Handle-connect entry point (React `onConnectExtended`): merges `defaultEdgeOptions` into the
+   * connection, adds the edge in an uncontrolled flow (`hasDefaultEdges`; direct `setEdges`, so
+   * no `(edgesChange)`), and fires the flow's `(connect)`. Returns the merged params so the
+   * handle can emit them from its own `(onConnect)`.
+   *
+   * Ported from packages/react/src/components/Handle/index.tsx:120-134.
+   */
+  connectExtended(params: import('@angflow/system').Connection): import('@angflow/system').Connection {
+    const edgeParams = { ...this.defaultEdgeOptions(), ...params };
+    if (this.hasDefaultEdges()) {
+      this.setEdges(addEdge(edgeParams as EdgeType | import('@angflow/system').Connection, this.edges(), { onError: this.onError() }) as EdgeType[]);
+    }
+    this.onConnect?.(edgeParams);
+    return edgeParams;
   }
 
   /** Writes a connection drag's state (XYHandle, edge reconnect). */

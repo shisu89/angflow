@@ -210,8 +210,7 @@ export class HandleComponent implements OnDestroy {
       panBy: (delta: { x: number; y: number }) => store.panBy(delta),
       cancelConnection: () => store.cancelConnection(),
       onConnect: (connection: Connection) => {
-        this.handleConnect.emit(connection);
-        store.onConnect?.(connection);
+        this.handleConnect.emit(store.connectExtended(connection));
       },
       onConnectStart: (event: MouseEvent | TouchEvent, params: { nodeId: string | null; handleId: string | null; handleType: HandleType | null }) => store.onConnectStart?.(event, params),
       onConnectEnd: (event: MouseEvent | TouchEvent, connectionState: FinalConnectionState) =>
@@ -297,8 +296,7 @@ export class HandleComponent implements OnDestroy {
       });
 
       if (isValid && connection) {
-        this.handleConnect.emit(connection);
-        store.onConnect?.(connection);
+        this.handleConnect.emit(store.connectExtended(connection));
       }
 
       const connectionState = store.getFinalClickConnectionState();

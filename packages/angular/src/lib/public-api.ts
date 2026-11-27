@@ -68,6 +68,7 @@ export { isNode, isEdge } from './utils/type-guards';
 
 // Node injection helper
 export { injectNgFlowNode } from './utils/inject-ng-flow-node';
+export { injectOnNodesChangeMiddleware, injectOnEdgesChangeMiddleware } from './utils/inject-change-middleware';
 
 // Agent bridge
 export {

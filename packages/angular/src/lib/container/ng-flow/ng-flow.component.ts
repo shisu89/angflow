@@ -16,6 +16,9 @@ import {
   DestroyRef,
   computed,
   TemplateRef,
+  Injector,
+  isDevMode,
+  afterNextRender,
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import {
@@ -275,6 +278,9 @@ export class NgFlowComponent<NodeType extends Node = Node, EdgeType extends Edge
   // Instantiated for its side effects: draws the click-to-connect preview line.
   private readonly clickConnectPreview = inject(ClickConnectPreview);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly injector = inject(Injector);
+  /** Dev-mode frozen-flow guard: armed once, on the first position/select changeset. */
+  private frozenCheckArmed = false;
   private readonly containerRef = viewChild<ElementRef<HTMLDivElement>>('container');
   private readonly paneRef = viewChild(PaneComponent);
 
@@ -776,6 +782,31 @@ export class NgFlowComponent<NodeType extends Node = Node, EdgeType extends Edge
   private lastEdgesRef: EdgeType[] | null = null;
   private defaultsAdopted = false;
 
+  /**
+   * Dev-mode guard (angflow deviation from React, which has none): a controlled flow ([nodes]
+   * bound, no [defaultNodes]) whose host doesn't apply the emitted changes is frozen. After the
+   * first emitted position/select changeset, one check runs after the next render and reports
+   * `'ng-controlled-frozen'` via `onError` if `[nodes]` did not change. Never re-arms.
+   */
+  private armFrozenFlowCheck(changes: NodeChangeset<NodeType>): void {
+    if (!isDevMode() || this.frozenCheckArmed) return;
+    if (this.nodesModel() === undefined || this.store.hasDefaultNodes()) return;
+    if (changes.getByType('position').length + changes.getByType('select').length === 0) return;
+    this.frozenCheckArmed = true;
+    const before = this.nodesModel();
+    afterNextRender(
+      () => {
+        if (this.nodesModel() === before) {
+          this.store.onError()(
+            'ng-controlled-frozen',
+            '<ng-flow> is controlled ([nodes] is bound) but [nodes] did not change after a position/select changeset was emitted, so the flow is frozen. Apply the changes in (nodesChange): `nodes = changes.applyTo(nodes)`, or bind [defaultNodes] for an uncontrolled flow.',
+          );
+        }
+      },
+      { injector: this.injector },
+    );
+  }
+
   constructor() {
     // Sync inputs → store via effects (React `StoreUpdater`).
     // [defaultNodes] / [defaultEdges] are adopted once, at the first run of this
@@ -905,10 +936,7 @@ export class NgFlowComponent<NodeType extends Node = Node, EdgeType extends Edge
     });
 
     effect(() => {
-      const opts = this.defaultEdgeOptions();
-      if (opts !== undefined) {
-        this.store.defaultEdgeOptions.set(opts);
-      }
+      this.store.defaultEdgeOptions.set(this.defaultEdgeOptions());
     });
 
     effect(() => {
@@ -966,6 +994,7 @@ export class NgFlowComponent<NodeType extends Node = Node, EdgeType extends Edge
 
     // Wire store change callbacks to outputs
     this.store.onNodesChange = (changes: NodeChangeset<NodeType>) => {
+      this.armFrozenFlowCheck(changes);
       this.nodesChange.emit(changes);
     };
 

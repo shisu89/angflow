@@ -619,3 +619,105 @@ describe('HandleComponent — click-connect end payload (#6117)', () => {
     }
   });
 });
+
+// ── connectExtended wiring (React Handle onConnectExtended) ──
+
+describe('HandleComponent — connect adds the edge, merges defaultEdgeOptions, orders (connect) first', () => {
+  let store: FlowStore;
+  let restoreElementFromPoint = (): void => {};
+  const spies: { mockRestore(): void }[] = [];
+  const CONN = { source: 'node-A', sourceHandle: null, target: 'b', targetHandle: null };
+
+  beforeEach(() => {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [HandleComponent],
+      providers: [provideZonelessChangeDetection(), FlowStore, { provide: NODE_ID, useValue: 'node-A' }],
+    });
+    store = TestBed.inject(FlowStore);
+  });
+
+  afterEach(() => {
+    restoreElementFromPoint();
+    restoreElementFromPoint = () => {};
+    for (const spy of spies.splice(0)) spy.mockRestore();
+  });
+
+  function mountSource() {
+    const fixture = TestBed.createComponent(HandleComponent);
+    setSignalInput(fixture.componentInstance, 'type', 'source' as HandleType);
+    fixture.detectChanges();
+    return fixture;
+  }
+
+  /** Completes a drag-connect by invoking the `onConnect` callback the handle hands XYHandle. */
+  function dragConnect(fixture: ReturnType<typeof mountSource>): void {
+    const spy = vi.spyOn(system.XYHandle, 'onPointerDown').mockImplementation(() => {});
+    spies.push(spy);
+    spy.mockClear();
+    fixture.componentInstance.onPointerDown(new MouseEvent('mousedown', { button: 0, bubbles: true }));
+    const params = spy.mock.calls[spy.mock.calls.length - 1][1] as unknown as { onConnect: (c: typeof CONN) => void };
+    params.onConnect(CONN);
+  }
+
+  /** Completes a click-connect: an armed start handle elsewhere, then a click on this handle. */
+  function clickConnect(fixture: ReturnType<typeof mountSource>): void {
+    restoreElementFromPoint = stubElementFromPoint();
+    spies.push(vi.spyOn(system.XYHandle, 'isValid').mockReturnValue({ connection: CONN, isValid: true } as never));
+    store.connectionClickStartHandle.set({ nodeId: 'b', handleId: null, type: 'source' });
+    (fixture.nativeElement as HTMLElement).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  }
+
+  const modes: [string, (f: ReturnType<typeof mountSource>) => void][] = [
+    ['drag-connect', (f) => dragConnect(f)],
+    ['click-connect', (f) => clickConnect(f)],
+  ];
+
+  for (const [name, connect] of modes) {
+    describe(name, () => {
+      it('adds one edge with defaultEdgeOptions merged when uncontrolled, without (edgesChange)', () => {
+        store.setDefaultNodesAndEdges([], []);
+        store.hasDefaultEdges.set(true);
+        store.defaultEdgeOptions.set({ animated: true } as never);
+        store.onEdgesChange = vi.fn();
+        connect(mountSource());
+        expect(store.edges()).toHaveLength(1);
+        expect(store.edges()[0]).toMatchObject({ id: 'xy-edge__node-A-b', source: 'node-A', target: 'b', animated: true });
+        expect(store.onEdgesChange).not.toHaveBeenCalled();
+      });
+
+      it('ignores a duplicate connect', () => {
+        store.setDefaultNodesAndEdges([], []);
+        store.hasDefaultEdges.set(true);
+        const fixture = mountSource();
+        connect(fixture);
+        store.connectionClickStartHandle.set({ nodeId: 'b', handleId: null, type: 'source' });
+        connect(fixture);
+        expect(store.edges()).toHaveLength(1);
+      });
+
+      it('adds nothing in a controlled flow, but still emits (connect) with the defaults', () => {
+        store.defaultEdgeOptions.set({ animated: true } as never);
+        const onConnect = vi.fn();
+        store.onConnect = onConnect;
+        connect(mountSource());
+        expect(store.edges()).toHaveLength(0);
+        expect(onConnect).toHaveBeenCalledTimes(1);
+        expect(onConnect.mock.calls[0][0]).toMatchObject({ source: 'node-A', target: 'b', animated: true });
+      });
+
+      it('fires the flow (connect) before the handle (onConnect), with the same merged payload', () => {
+        store.defaultEdgeOptions.set({ animated: true } as never);
+        const order: string[] = [];
+        const payloads: unknown[] = [];
+        store.onConnect = (c) => { order.push('flow'); payloads.push(c); };
+        const fixture = mountSource();
+        fixture.componentInstance.handleConnect.subscribe((c) => { order.push('handle'); payloads.push(c); });
+        connect(fixture);
+        expect(order).toEqual(['flow', 'handle']);
+        expect(payloads[0]).toBe(payloads[1]);
+        expect(payloads[0]).toMatchObject({ animated: true });
+      });
+    });
+  }
+});
