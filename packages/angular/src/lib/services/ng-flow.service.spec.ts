@@ -302,21 +302,248 @@ describe('NgFlowService', () => {
     });
   });
 
-  // ── batch: coalescing through the service layer ───────────────────────
+  // ── synchronous writes coalesce through the queue (batch() is gone) ──
 
-  describe('batch through service', () => {
-    it('setNodes + setEdges + addNodes in one batch = one version bump', () => {
+  describe('synchronous writes coalesce into one changeset', () => {
+    it('setNodes + setEdges + addNodes in one tick = one node changeset and one write per queue', async () => {
       const v0 = store.version();
+      const nodeSets: NodeChangeset<Node>[] = [];
+      store.onNodesChange = (c) => nodeSets.push(c);
 
-      service.batch(() => {
-        service.setNodes([makeNode('1')]);
-        service.setEdges([makeEdge('e1', '1', '2')]);
-        service.addNodes(makeNode('2'));
-      });
+      service.setNodes([makeNode('1')]);
+      service.setEdges([makeEdge('e1', '1', '2')]);
+      service.addNodes(makeNode('2'));
 
-      expect(store.version()).toBe(v0 + 1);
+      // Nothing is applied until the flush.
+      expect(store.version()).toBe(v0);
+      expect(store.nodes()).toHaveLength(0);
+      await flushed();
+
+      // One bump per queue (nodes, then edges), never one per call.
+      expect(store.version()).toBe(v0 + 2);
+      expect(nodeSets.map((c) => c.toArray())).toEqual([
+        [
+          { id: '1', type: 'add', item: makeNode('1') },
+          { id: '2', type: 'add', item: makeNode('2') },
+        ],
+      ]);
       expect(store.nodes()).toHaveLength(2);
       expect(store.edges()).toHaveLength(1);
+    });
+  });
+
+  // ── queued writes (React useReactFlow + BatchProvider) ─────────────────
+
+  describe('queued writes (React useReactFlow)', () => {
+    let nodeSets: NodeChangeset<Node>[];
+
+    beforeEach(() => {
+      nodeSets = [];
+      store.onNodesChange = (c) => nodeSets.push(c);
+    });
+
+    it('setNodes emits nothing synchronously; the flush emits one add/replace/remove diff', async () => {
+      const a = makeNode('a');
+      seedUncontrolled(store, [a, makeNode('b')]);
+      const a2 = makeNode('a', { position: { x: 5, y: 5 } });
+      const c = makeNode('c');
+
+      service.setNodes([a2, c]);
+      expect(nodeSets).toEqual([]);
+      expect(service.getNodes().map((n) => n.id)).toEqual(['a', 'b']);
+      expect(service.getNode('a')).toBe(a);
+
+      await flushed();
+      expect(nodeSets.map((cs) => cs.toArray())).toEqual([
+        // toArray() groups by change type.
+        [
+          { id: 'c', type: 'add', item: c },
+          { id: 'a', type: 'replace', item: a2 },
+          { id: 'b', type: 'remove' },
+        ],
+      ]);
+      expect(service.getNodes().map((n) => n.id)).toEqual(['a', 'c']);
+    });
+
+    it('two setNodes in one tick give one changeset, diffed against the state before the tick', async () => {
+      seedUncontrolled(store, [makeNode('a')]);
+      service.setNodes([makeNode('x')]);
+      service.setNodes([makeNode('y')]);
+      await flushed();
+      expect(nodeSets.map((cs) => cs.toArray())).toEqual([
+        [
+          { id: 'y', type: 'add', item: makeNode('y') },
+          { id: 'a', type: 'remove' },
+        ],
+      ]);
+      expect(store.nodes().map((n) => n.id)).toEqual(['y']);
+    });
+
+    it('an updater receives the result of the items queued before it', async () => {
+      const first = [makeNode('a')];
+      let received: Node[] | undefined;
+      service.setNodes(first);
+      service.setNodes((prev) => {
+        received = prev;
+        return [...prev, makeNode('x')];
+      });
+      await flushed();
+      expect(received).toBe(first);
+      expect(store.nodes().map((n) => n.id)).toEqual(['a', 'x']);
+      expect(nodeSets).toHaveLength(1);
+    });
+
+    it('addNodes(n); addNodes(m) give one changeset with two adds carrying clones', async () => {
+      const n = makeNode('n');
+      const m = makeNode('m');
+      service.addNodes(n);
+      service.addNodes([m]);
+      await flushed();
+      expect(nodeSets).toHaveLength(1);
+      const adds = nodeSets[0].getByType('add');
+      expect(adds.map((ch) => ch.item)).toEqual([n, m]);
+      expect(adds[0].item).not.toBe(n);
+      expect(adds[1].item).not.toBe(m);
+      // The store holds the caller's objects (next), not the clones.
+      expect(store.nodes()[0]).toBe(n);
+    });
+
+    it("updateNode('1', { data }) emits one replace change carrying the merged node", async () => {
+      seedUncontrolled(store, [makeNode('1', { data: { old: true }, className: 'k' })]);
+      service.updateNode('1', { data: { fresh: 1 } });
+      await flushed();
+      expect(nodeSets.map((cs) => cs.toArray())).toEqual([
+        [{ id: '1', type: 'replace', item: makeNode('1', { data: { fresh: 1 }, className: 'k' }) }],
+      ]);
+    });
+
+    it('a setNodes called from a (nodesChange) handler that a flush triggered is not lost', async () => {
+      let reentered = false;
+      store.onNodesChange = (c) => {
+        nodeSets.push(c);
+        if (!reentered) {
+          reentered = true;
+          service.setNodes((prev) => [...prev, makeNode('late')]);
+        }
+      };
+      service.setNodes([makeNode('a')]);
+      await flushed();
+      await flushed();
+      expect(store.nodes().map((n) => n.id)).toEqual(['a', 'late']);
+      expect(nodeSets.map((cs) => cs.getByType('add').map((ch) => ch.id))).toEqual([['a'], ['late']]);
+    });
+
+    it('uncontrolled: the store holds the very next array after the flush', async () => {
+      const next = [makeNode('a'), makeNode('b')];
+      service.setNodes(next);
+      await flushed();
+      expect(store.nodes()).toBe(next);
+    });
+
+    it("React's set-nodes-batching example: queued setNodes and six updateNode updaters compose in one changeset", async () => {
+      const A = { id: 'a', data: { label: 'A' }, position: { x: 250, y: 5 } } as Node;
+      const B = { id: 'b', data: { label: 'B' }, position: { x: 100, y: 100 } } as Node;
+      const C = { id: 'c', data: { label: 'C' }, position: { x: 400, y: 100 } } as Node;
+      const move = (n: Node) => ({ position: { x: n.position.x + 20, y: n.position.y + 20 } });
+
+      // triggerMultipleSetNodes
+      service.setNodes([A]);
+      service.setNodes((nodes) => [...nodes, B]);
+      service.setNodes((nodes) => [...nodes, C]);
+      service.setNodes((nodes) => nodes.map((n) => (n.id === 'a' ? { ...n, ...move(n) } : n)));
+      // triggerMultipleUpdateNodes
+      service.updateNode('a', move);
+      service.updateNode('b', move);
+      service.updateNode('c', move);
+      service.updateNode('a', (n) => ({ data: { ...n.data, label: 'A 1' } }));
+      service.updateNode('b', (n) => ({ data: { ...n.data, label: 'B 1' } }));
+      service.updateNode('c', (n) => ({ data: { ...n.data, label: 'C 1' } }));
+      expect(nodeSets).toEqual([]);
+      await flushed();
+
+      expect(nodeSets).toHaveLength(1);
+      expect(nodeSets[0].toArray()).toEqual([
+        { id: 'a', type: 'add', item: { id: 'a', data: { label: 'A 1' }, position: { x: 290, y: 45 } } },
+        { id: 'b', type: 'add', item: { id: 'b', data: { label: 'B 1' }, position: { x: 120, y: 120 } } },
+        { id: 'c', type: 'add', item: { id: 'c', data: { label: 'C 1' }, position: { x: 420, y: 120 } } },
+      ]);
+      expect(store.nodes().map((n) => [n.id, n.position, n.data['label']])).toEqual([
+        ['a', { x: 290, y: 45 }, 'A 1'],
+        ['b', { x: 120, y: 120 }, 'B 1'],
+        ['c', { x: 420, y: 120 }, 'C 1'],
+      ]);
+      // The callers' objects are untouched.
+      expect(A.position).toEqual({ x: 250, y: 5 });
+      expect(A.data).toEqual({ label: 'A' });
+    });
+
+    it('getNodes(), getEdges() and toObject() return shallow copies', async () => {
+      seedUncontrolled(store, [makeNode('a'), makeNode('b')], [makeEdge('e1', 'a', 'b')]);
+      const [a, b] = store.nodes();
+      const [e1] = store.edges();
+
+      const nodes = service.getNodes();
+      expect(nodes).toEqual([a, b]);
+      expect(nodes[0]).not.toBe(a);
+      expect(nodes).not.toBe(store.nodes());
+      const picked = service.getNodes(['b']);
+      expect(picked).toEqual([b]);
+      expect(picked[0]).not.toBe(b);
+
+      const edges = service.getEdges();
+      expect(edges).toEqual([e1]);
+      expect(edges[0]).not.toBe(e1);
+      expect(edges).not.toBe(store.edges());
+
+      const obj = service.toObject();
+      expect(obj.nodes).toEqual([a, b]);
+      expect(obj.nodes[0]).not.toBe(a);
+      expect(obj.edges).toEqual([e1]);
+      expect(obj.edges[0]).not.toBe(e1);
+
+      // Mutating a copy changes nothing in the flow; getNode stays live.
+      nodes[0].position = { x: 99, y: 99 };
+      expect(store.nodes()[0].position).toEqual({ x: 0, y: 0 });
+      expect(service.getNode('a')).toBe(a);
+      expect(service.getEdge('e1')).toBe(e1);
+    });
+
+    it('neither [defaultNodes] nor a host apply: setNodes emits but stores nothing', async () => {
+      store.hasDefaultNodes.set(false);
+      store.hasDefaultEdges.set(false);
+      const edgeSets: EdgeChangeset<Edge>[] = [];
+      store.onEdgesChange = (c) => edgeSets.push(c);
+
+      service.setNodes([makeNode('a')]);
+      service.setEdges([makeEdge('e1', 'a', 'a')]);
+      await flushed();
+
+      expect(nodeSets.map((cs) => cs.toArray())).toEqual([[{ id: 'a', type: 'add', item: makeNode('a') }]]);
+      expect(edgeSets.map((cs) => cs.toArray())).toEqual([[{ id: 'e1', type: 'add', item: makeEdge('e1', 'a', 'a') }]]);
+      expect(store.nodes()).toEqual([]);
+      expect(store.edges()).toEqual([]);
+      expect(service.getNode('a')).toBeUndefined();
+    });
+
+    it('flushQueues() applies queued writes synchronously; getStoreGraph() returns the live arrays', () => {
+      const next = [makeNode('a')];
+      service.setNodes(next);
+      service.addEdges(makeEdge('e1', 'a', 'a'));
+      service.flushQueues();
+      const graph = service.getStoreGraph();
+      expect(graph.nodes).toBe(next);
+      expect(graph.nodes).toBe(store.nodes());
+      expect(graph.edges).toBe(store.edges());
+      expect(graph.edges.map((e) => e.id)).toEqual(['e1']);
+      expect(nodeSets).toHaveLength(1);
+    });
+
+    it('deleteElements and the viewport methods are not queued', async () => {
+      seedUncontrolled(store, [makeNode('a'), makeNode('b')]);
+      const done = service.deleteElements({ nodes: [{ id: 'a' }] });
+      await done;
+      expect(store.nodes().map((n) => n.id)).toEqual(['b']);
+      expect(nodeSets.map((cs) => cs.toArray())).toEqual([[{ id: 'a', type: 'remove' }]]);
     });
   });
 
@@ -376,36 +603,43 @@ describe('NgFlowService', () => {
 
   // ── update APIs emit upstream 1.0 'update' / 'data' changes ───────────
 
-  describe('update APIs emit update/data changes', () => {
+  describe('update APIs emit replace changes', () => {
     let nodeChanges: unknown[][];
     let edgeChanges: unknown[][];
+    const node1 = (overrides: Partial<Node> = {}) => makeNode('1', { data: { label: 'old', keep: true }, ...overrides });
+    const edge1 = (overrides: Partial<Edge> = {}) => makeEdge('e1', '1', '2', { data: { a: 1 }, ...overrides });
 
     beforeEach(() => {
-      seedUncontrolled(store, [makeNode('1', { data: { label: 'old', keep: true } })]);
-      seedUncontrolled(store, undefined, [makeEdge('e1', '1', '2', { data: { a: 1 } })]);
+      seedUncontrolled(store, [node1()]);
+      seedUncontrolled(store, undefined, [edge1()]);
+      // Edges are controlled by a host that applies (an uncontrolled edge flush emits nothing, as React).
+      store.hasDefaultEdges.set(false);
       nodeChanges = [];
       edgeChanges = [];
       store.onNodesChange = (c) => nodeChanges.push(c.toArray());
-      store.onEdgesChange = (c) => edgeChanges.push(c.toArray());
+      store.onEdgesChange = (c) => {
+        edgeChanges.push(c.toArray());
+        store.setEdges(c.applyTo(store.edges()));
+      };
     });
 
-    it('updateNode emits a single update change carrying only the partial', async () => {
+    it('updateNode emits a single replace change carrying the merged node', async () => {
       service.updateNode('1', { width: 80 });
       await flushed();
-      expect(nodeChanges).toEqual([[{ id: '1', type: 'update', item: { width: 80 } }]]);
+      expect(nodeChanges).toEqual([[{ id: '1', type: 'replace', item: node1({ width: 80 }) }]]);
       expect(store.nodes()[0].width).toBe(80);
     });
 
     it('updateNode resolves an updater function against the current node first', async () => {
       service.updateNode('1', (n) => ({ position: { x: n.position.x + 5, y: 7 } }));
       await flushed();
-      expect(nodeChanges).toEqual([[{ id: '1', type: 'position', position: { x: 5, y: 7 } }]]);
+      expect(nodeChanges).toEqual([[{ id: '1', type: 'replace', item: node1({ position: { x: 5, y: 7 } }) }]]);
     });
 
-    it('updateNodeData emits a merging data change (no replace flag)', async () => {
+    it('updateNodeData emits a replace change with data merged', async () => {
       service.updateNodeData('1', { label: 'new' });
       await flushed();
-      expect(nodeChanges).toEqual([[{ id: '1', type: 'data', data: { label: 'new' } }]]);
+      expect(nodeChanges).toEqual([[{ id: '1', type: 'replace', item: node1({ data: { label: 'new', keep: true } }) }]]);
       expect(store.nodes()[0].data).toEqual({ label: 'new', keep: true });
     });
 
@@ -418,24 +652,26 @@ describe('NgFlowService', () => {
       });
       await flushed();
       expect(received).toBe(current);
-      expect(nodeChanges).toEqual([[{ id: '1', type: 'data', data: { label: 'old!' } }]]);
+      expect(nodeChanges).toEqual([[{ id: '1', type: 'replace', item: node1({ data: { label: 'old!', keep: true } }) }]]);
       expect(store.nodes()[0].data).toEqual({ label: 'old!', keep: true });
     });
 
-    it('updateEdge / updateEdgeData emit update / data changes', async () => {
+    it('updateEdge / updateEdgeData emit replace changes', async () => {
       service.updateEdge('e1', { animated: true });
       await flushed();
       service.updateEdgeData('e1', { b: 2 });
       await flushed();
       expect(edgeChanges).toEqual([
-        [{ id: 'e1', type: 'update', item: { animated: true } }],
-        [{ id: 'e1', type: 'data', data: { b: 2 } }],
+        [{ id: 'e1', type: 'replace', item: edge1({ animated: true }) }],
+        [{ id: 'e1', type: 'replace', item: edge1({ animated: true, data: { a: 1, b: 2 } }) }],
       ]);
       expect(store.edges()[0].animated).toBe(true);
       expect(store.edges()[0].data).toEqual({ a: 1, b: 2 });
     });
 
-    it('all four return early for an unknown id', async () => {
+    it('all four leave the graph unchanged for an unknown id', async () => {
+      const [n1] = store.nodes();
+      const [e1] = store.edges();
       service.updateNode('ghost', { width: 1 });
       await flushed();
       service.updateNodeData('ghost', { x: 1 });
@@ -444,8 +680,12 @@ describe('NgFlowService', () => {
       await flushed();
       service.updateEdgeData('ghost', { x: 1 });
       await flushed();
+      // The node queue skips an empty diff; a controlled edge flush emits it anyway (React quirk).
       expect(nodeChanges).toEqual([]);
-      expect(edgeChanges).toEqual([]);
+      expect(edgeChanges).toEqual([[], []]);
+      expect(store.nodes()).toEqual([n1]);
+      expect(store.nodes()[0]).toBe(n1);
+      expect(store.edges()[0]).toBe(e1);
     });
 
     it('addNodes / addEdges emit add changes carrying the id', async () => {
@@ -457,6 +697,9 @@ describe('NgFlowService', () => {
       await flushed();
       expect(nodeChanges).toEqual([[{ id: '2', type: 'add', item: n2 }]]);
       expect(edgeChanges).toEqual([[{ id: 'e2', type: 'add', item: e2 }]]);
+      // The diff carries clones, as React's getElementsDiffChanges.
+      expect((nodeChanges[0][0] as { item: Node }).item).not.toBe(n2);
+      expect((edgeChanges[0][0] as { item: Edge }).item).not.toBe(e2);
       expect(store.nodes().map((n) => n.id)).toEqual(['1', '2']);
       expect(store.edges().map((e) => e.id)).toEqual(['e1', 'e2']);
     });
@@ -473,7 +716,11 @@ describe('NgFlowService', () => {
       service.updateNode('a', { parentId: undefined });
       await flushed();
 
-      expect(nodeChanges).toEqual([[{ id: 'a', type: 'update', item: { parentId: undefined } }]]);
+      const [[change]] = nodeChanges as { id: string; type: string; item: Node }[][];
+      expect(change).toEqual({ id: 'a', type: 'replace', item: makeNode('a', { position: { x: 10, y: 10 } }) });
+      // The key is kept with an undefined value, so applying the replace clears the field.
+      expect(Object.prototype.hasOwnProperty.call(change.item, 'parentId')).toBe(true);
+      expect(change.item.parentId).toBeUndefined();
       expect(store.nodes().find((n) => n.id === 'a')?.parentId).toBeUndefined();
       expect(store.nodeLookup.get('a')?.parentId).toBeUndefined();
       expect(store.parentLookup.get('g')?.has('a') ?? false).toBe(false);
@@ -482,43 +729,48 @@ describe('NgFlowService', () => {
     });
   });
 
-  // ── update APIs: { replace } and the Svelte-style split (E1) ──────────
+  // ── update APIs: React's replace changes and { replace } ───────────────
 
-  describe('update APIs: split changes and { replace }', () => {
+  describe('update APIs: replace changes and { replace }', () => {
     let nodeSets: NodeChangeset<Node>[];
     let edgeSets: EdgeChangeset<Edge>[];
     const nodeChanges = () => nodeSets.map((c) => c.toArray());
     const edgeChanges = () => edgeSets.map((c) => c.toArray());
+    const node1 = (overrides: Partial<Node> = {}) =>
+      makeNode('1', { position: { x: 10, y: 20 }, data: { label: 'old', keep: true }, ...overrides });
+    const edge1 = (overrides: Partial<Edge> = {}) => makeEdge('e1', '1', '2', { data: { a: 1, b: 2 }, ...overrides });
 
     beforeEach(() => {
-      seedUncontrolled(store, [makeNode('1', { position: { x: 10, y: 20 }, data: { label: 'old', keep: true } })]);
-      seedUncontrolled(store, undefined, [makeEdge('e1', '1', '2', { data: { a: 1, b: 2 } })]);
+      seedUncontrolled(store, [node1()]);
+      seedUncontrolled(store, undefined, [edge1()]);
+      // Edges are controlled by a host that applies (an uncontrolled edge flush emits nothing, as React).
+      store.hasDefaultEdges.set(false);
       nodeSets = [];
       edgeSets = [];
       store.onNodesChange = (c) => nodeSets.push(c);
-      store.onEdgesChange = (c) => edgeSets.push(c);
+      store.onEdgesChange = (c) => {
+        edgeSets.push(c);
+        store.setEdges(c.applyTo(store.edges()));
+      };
     });
 
-    it('updateNode({ position }) emits exactly one position change that getByType sees', async () => {
+    it("updateNode({ position }) emits one replace change that getByType('replace') sees", async () => {
       service.updateNode('1', { position: { x: 30, y: 40 } });
       await flushed();
-      expect(nodeChanges()).toEqual([[{ id: '1', type: 'position', position: { x: 30, y: 40 } }]]);
-      expect(nodeSets[0].getByType('position')).toEqual([{ id: '1', type: 'position', position: { x: 30, y: 40 } }]);
+      expect(nodeChanges()).toEqual([[{ id: '1', type: 'replace', item: node1({ position: { x: 30, y: 40 } }) }]]);
+      expect(nodeSets[0].getByType('replace')[0].item.position).toEqual({ x: 30, y: 40 });
+      expect(nodeSets[0].getByType('position')).toEqual([]);
       expect(nodeSets[0].getByType('update')).toEqual([]);
       expect(store.nodes()[0].position).toEqual({ x: 30, y: 40 });
       expect(store.nodeLookup.get('1')!.internals.positionAbsolute).toEqual({ x: 30, y: 40 });
     });
 
-    it('updateNode({ position, data, className }) emits position + replacing data + update in one changeset', async () => {
+    it('updateNode({ position, data, className }) emits one replace change; data is replaced, not merged', async () => {
       const data = { label: 'new' };
       service.updateNode('1', { position: { x: 1, y: 2 }, data, className: 'hot' });
       await flushed();
       expect(nodeChanges()).toEqual([
-        [
-          { id: '1', type: 'position', position: { x: 1, y: 2 } },
-          { id: '1', type: 'data', data: { label: 'new' }, replace: true },
-          { id: '1', type: 'update', item: { className: 'hot' } },
-        ],
+        [{ id: '1', type: 'replace', item: node1({ position: { x: 1, y: 2 }, data: { label: 'new' }, className: 'hot' }) }],
       ]);
       const n = store.nodes()[0];
       expect(n.position).toEqual({ x: 1, y: 2 });
@@ -527,13 +779,13 @@ describe('NgFlowService', () => {
       expect(n.className).toBe('hot');
     });
 
-    it('updateNode with an unchanged position emits no position change', async () => {
+    it('updateNode with an unchanged position emits one replace change', async () => {
       service.updateNode('1', { position: { x: 10, y: 20 }, className: 'c' });
       await flushed();
-      expect(nodeChanges()).toEqual([[{ id: '1', type: 'update', item: { className: 'c' } }]]);
+      expect(nodeChanges()).toEqual([[{ id: '1', type: 'replace', item: node1({ className: 'c' }) }]]);
     });
 
-    it('updateNode with only an unchanged position (or the same data object) emits nothing', async () => {
+    it('updateNode with only an unchanged position (or the same data object) still emits a replace (React parity)', async () => {
       const sameData = store.nodes()[0].data;
       service.updateNode('1', { position: { x: 10, y: 20 } });
       await flushed();
@@ -541,7 +793,14 @@ describe('NgFlowService', () => {
       await flushed();
       service.updateNode('1', {});
       await flushed();
-      expect(nodeSets).toEqual([]);
+      // Every updateNode builds a new node object, so the diff always replaces it.
+      expect(nodeChanges()).toEqual([
+        [{ id: '1', type: 'replace', item: node1() }],
+        [{ id: '1', type: 'replace', item: node1() }],
+        [{ id: '1', type: 'replace', item: node1() }],
+      ]);
+      expect(store.nodes()[0]).toEqual(node1());
+      expect(store.nodes()[0].data).toBe(sameData);
     });
 
     it('updateNode(..., { replace: true }) with a full node emits one replace change', async () => {
@@ -553,16 +812,16 @@ describe('NgFlowService', () => {
       expect(store.nodes()[0].position).toEqual({ x: 5, y: 5 });
     });
 
-    it('updateNode(..., { replace: true }) with a partial falls back to the split', async () => {
+    it('updateNode(..., { replace: true }) with a partial falls back to a merge', async () => {
       service.updateNode('1', { className: 'p' }, { replace: true });
       await flushed();
-      expect(nodeChanges()).toEqual([[{ id: '1', type: 'update', item: { className: 'p' } }]]);
+      expect(nodeChanges()).toEqual([[{ id: '1', type: 'replace', item: node1({ className: 'p' }) }]]);
     });
 
     it('updateNodeData(..., { replace: true }) replaces data entirely', async () => {
       service.updateNodeData('1', { label: 'only' }, { replace: true });
       await flushed();
-      expect(nodeChanges()).toEqual([[{ id: '1', type: 'data', data: { label: 'only' }, replace: true }]]);
+      expect(nodeChanges()).toEqual([[{ id: '1', type: 'replace', item: node1({ data: { label: 'only' } }) }]]);
       expect(store.nodes()[0].data).toEqual({ label: 'only' });
     });
 
@@ -581,23 +840,20 @@ describe('NgFlowService', () => {
       expect(store.edges()[0].animated).toBe(true);
     });
 
-    it('updateEdge({ data, label }) emits a replacing data change + update', async () => {
+    it('updateEdge({ data, label }) emits one replace change; data is replaced, not merged', async () => {
       service.updateEdge('e1', { data: { z: 9 }, label: 'L' });
       await flushed();
-      expect(edgeChanges()).toEqual([
-        [
-          { id: 'e1', type: 'data', data: { z: 9 }, replace: true },
-          { id: 'e1', type: 'update', item: { label: 'L' } },
-        ],
-      ]);
+      expect(edgeChanges()).toEqual([[{ id: 'e1', type: 'replace', item: edge1({ data: { z: 9 }, label: 'L' }) }]]);
       expect(store.edges()[0].data).toEqual({ z: 9 });
       expect(store.edges()[0].label).toBe('L');
     });
 
-    it('updateEdge with the same data object and nothing else emits nothing', async () => {
-      service.updateEdge('e1', { data: store.edges()[0].data });
+    it('updateEdge with the same data object and nothing else still emits a replace (React parity)', async () => {
+      const sameData = store.edges()[0].data;
+      service.updateEdge('e1', { data: sameData });
       await flushed();
-      expect(edgeSets).toEqual([]);
+      expect(edgeChanges()).toEqual([[{ id: 'e1', type: 'replace', item: edge1() }]]);
+      expect(store.edges()[0].data).toBe(sameData);
     });
 
     it('updateEdgeData passes the current edge to an updater function', async () => {
@@ -608,14 +864,14 @@ describe('NgFlowService', () => {
       });
       await flushed();
       expect(received?.id).toBe('e1');
-      expect(edgeChanges()).toEqual([[{ id: 'e1', type: 'data', data: { b: 3, from: '1' } }]]);
+      expect(edgeChanges()).toEqual([[{ id: 'e1', type: 'replace', item: edge1({ data: { a: 1, b: 3, from: '1' } }) }]]);
       expect(store.edges()[0].data).toEqual({ a: 1, b: 3, from: '1' });
     });
 
     it('updateEdgeData(..., { replace: true }) replaces data entirely', async () => {
       service.updateEdgeData('e1', { only: true }, { replace: true });
       await flushed();
-      expect(edgeChanges()).toEqual([[{ id: 'e1', type: 'data', data: { only: true }, replace: true }]]);
+      expect(edgeChanges()).toEqual([[{ id: 'e1', type: 'replace', item: edge1({ data: { only: true } }) }]]);
       expect(store.edges()[0].data).toEqual({ only: true });
     });
   });
@@ -712,7 +968,7 @@ describe('NgFlowService', () => {
       store.onNodesChange = (c) => nodeSets.push(c);
     }
 
-    it('moves a top-level node into a parent, keeping it in place, in one update + position changeset', async () => {
+    it('moves a top-level node into a parent, keeping it in place, in one replace change', async () => {
       service.setNodes([
         makeNode('g', { type: 'group', position: { x: 50, y: 60 }, width: 400, height: 400 }),
         makeNode('a', { position: { x: 200, y: 200 }, width: 50, height: 50 }),
@@ -724,8 +980,11 @@ describe('NgFlowService', () => {
       await flushed();
       expect(nodeSets.length).toBe(1);
       expect(nodeSets[0].toArray()).toEqual([
-        { id: 'a', type: 'position', position: { x: 150, y: 140 } },
-        { id: 'a', type: 'update', item: { parentId: 'g' } },
+        {
+          id: 'a',
+          type: 'replace',
+          item: makeNode('a', { parentId: 'g', position: { x: 150, y: 140 }, width: 50, height: 50 }),
+        },
       ]);
       expect(service.getNode('a')?.parentId).toBe('g');
       expect(service.getNode('a')?.position).toEqual({ x: 150, y: 140 });
@@ -744,9 +1003,11 @@ describe('NgFlowService', () => {
       service.changeParent('a', null);
       await flushed();
       expect(nodeSets[0].toArray()).toEqual([
-        { id: 'a', type: 'position', position: { x: 60, y: 80 } },
-        { id: 'a', type: 'update', item: { parentId: undefined } },
+        { id: 'a', type: 'replace', item: makeNode('a', { position: { x: 60, y: 80 }, width: 50, height: 50 }) },
       ]);
+      const item = (nodeSets[0].toArray()[0] as { item: Node }).item;
+      expect(Object.prototype.hasOwnProperty.call(item, 'parentId')).toBe(true);
+      expect(item.parentId).toBeUndefined();
       expect(service.getNode('a')?.parentId).toBeUndefined();
       expect(store.parentLookup.get('g')?.has('a') ?? false).toBe(false);
       expect(abs('a')).toEqual(before);
@@ -2006,6 +2267,22 @@ describe('groupNodes', () => {
     expect(service.getAbsolutePosition('b')).toEqual({ x: 300, y: 200 });
   });
 
+  it("produces a parented member with no missing-parent or error-005 warning (queued add + reparent)", async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    onTestFinished(() => warn.mockRestore());
+    service.setNodes([
+      makeNode('a', { position: { x: 100, y: 100 }, width: 50, height: 50 }),
+      makeNode('b', { position: { x: 300, y: 200 }, width: 50, height: 50 }),
+    ]);
+    await flushed();
+    await service.groupNodes(['a', 'b'], { groupId: 'g' });
+    await flushed();
+    expect(service.getNode('a')?.parentId).toBe('g');
+    expect(TestBed.inject(FlowStore).parentLookup.get('g')?.has('a')).toBe(true);
+    expect(service.getAbsolutePosition('a')).toEqual({ x: 100, y: 100 });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it('throws when the group id already exists, leaving the flow untouched', async () => {
     service.setNodes([
       makeNode('a', { position: { x: 100, y: 100 }, width: 50, height: 50 }),
@@ -2113,11 +2390,13 @@ describe('setNodeGroup', () => {
     expect(a.extent).toBeUndefined();
     expect(store.nodeLookup.get('a')!.internals.positionAbsolute).toEqual(before);
     expect(sets).toEqual([
-      [
-        { id: 'a', type: 'position', position: { x: 200, y: 200 } },
-        { id: 'a', type: 'update', item: { parentId: undefined, extent: undefined } },
-      ],
+      [{ id: 'a', type: 'replace', item: makeNode('a', { position: { x: 200, y: 200 }, width: 50, height: 50 }) }],
     ]);
+    const item = (sets[0][0] as { item: Node }).item;
+    expect(Object.prototype.hasOwnProperty.call(item, 'parentId')).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(item, 'extent')).toBe(true);
+    expect(item.parentId).toBeUndefined();
+    expect(item.extent).toBeUndefined();
 
     service.updateNode('a', { parentId: 'g', extent: 'parent', position: { x: 10, y: 10 } });
     await flushed();
@@ -2128,7 +2407,7 @@ describe('setNodeGroup', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
-  it('reparents in one synchronous changeset (update + position), via changeParent', async () => {
+  it('reparents in one queued replace change, via changeParent', async () => {
     const store = TestBed.inject(FlowStore);
     service.setNodes([
       makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
@@ -2140,14 +2419,11 @@ describe('setNodeGroup', () => {
     store.onNodesChange = (c) => sets.push(c.toArray());
     const done = service.setNodeGroup('a', 'g');
     await flushed();
-    // Applied before the promise settles: no animation or deferred step.
+    // Applied on the flush, before the promise settles: no animation or deferred step.
     expect(service.getNode('a')?.parentId).toBe('g');
     await expect(done).resolves.toBeUndefined();
     expect(sets).toEqual([
-      [
-        { id: 'a', type: 'position', position: { x: 150, y: 150 } },
-        { id: 'a', type: 'update', item: { parentId: 'g' } },
-      ],
+      [{ id: 'a', type: 'replace', item: makeNode('a', { parentId: 'g', position: { x: 150, y: 150 }, width: 50, height: 50 }) }],
     ]);
     expect(store.nodeLookup.get('a')!.internals.positionAbsolute).toEqual(before);
   });

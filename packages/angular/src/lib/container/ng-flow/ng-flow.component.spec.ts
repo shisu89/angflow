@@ -7,6 +7,7 @@ import { NgFlowComponent } from './ng-flow.component';
 import { NgFlowService } from '../../services/ng-flow.service';
 import type { Node, Edge } from '../../types';
 import { PaneComponent } from '../pane/pane.component';
+import { flushed } from '../../testing/flow-test-helpers';
 
 /** Set an input() signal's value directly without going through the template. */
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
@@ -608,15 +609,16 @@ describe('NgFlowComponent (nodesChange)/(edgesChange) changesets', () => {
     expect(host.edges()[0].selected).toBe(true);
   });
 
-  it('updateNode then updateNodeData on the same node in one tick both take effect', () => {
+  it('updateNode then updateNodeData on the same node in one tick both take effect', async () => {
     const { fixture, inst, flow, host } = setup();
     flow.updateNode('a', { width: 120 });
     flow.updateNodeData('a', { extra: 1 });
+    await flushed();
     fixture.detectChanges();
 
+    // The two queued updaters compose into one replace change.
     expect(host.nodeChangesets.map((c) => c.toArray())).toEqual([
-      [{ id: 'a', type: 'update', item: { width: 120 } }],
-      [{ id: 'a', type: 'data', data: { extra: 1 } }],
+      [{ id: 'a', type: 'replace', item: { id: 'a', position: { x: 0, y: 0 }, data: { label: 'A', extra: 1 }, width: 120 } }],
     ]);
     for (const nodes of [host.nodes(), inst.store.nodes()]) {
       const a = nodes.find((n) => n.id === 'a')!;
@@ -625,15 +627,16 @@ describe('NgFlowComponent (nodesChange)/(edgesChange) changesets', () => {
     }
   });
 
-  it('updateEdge then updateEdgeData on the same edge in one tick both take effect', () => {
+  it('updateEdge then updateEdgeData on the same edge in one tick both take effect', async () => {
     const { fixture, inst, flow, host } = setup();
     flow.updateEdge('e1', { label: 'L' });
     flow.updateEdgeData('e1', { weight: 2 });
+    await flushed();
     fixture.detectChanges();
 
+    // The two queued updaters compose into one replace change.
     expect(host.edgeChangesets.map((c) => c.toArray())).toEqual([
-      [{ id: 'e1', type: 'update', item: { label: 'L' } }],
-      [{ id: 'e1', type: 'data', data: { weight: 2 } }],
+      [{ id: 'e1', type: 'replace', item: { id: 'e1', source: 'a', target: 'b', label: 'L', data: { weight: 2 } } }],
     ]);
     for (const edges of [host.edges(), inst.store.edges()]) {
       expect(edges[0].label).toBe('L');

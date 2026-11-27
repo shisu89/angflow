@@ -44,10 +44,10 @@ export class ConnectionUpdatesNodeComponent {
   }
 
   protected add(): void {
-    this.flow.setEdges([...this.flow.getEdges(), { id: 'ac', source: 'a', target: 'c' }]);
+    this.flow.setEdges((edges) => [...edges, { id: 'ac', source: 'a', target: 'c' }]);
   }
   protected remove(): void {
-    this.flow.setEdges(this.flow.getEdges().filter(({ id }) => id !== 'ab'));
+    this.flow.setEdges((edges) => edges.filter(({ id }) => id !== 'ab'));
   }
   protected removeAll(): void {
     this.flow.setEdges([]);

@@ -8,6 +8,7 @@ import { FlowStore } from '../../services/flow-store.service';
 import { NgFlowService } from '../../services/ng-flow.service';
 import type { Node } from '../../types';
 import { initialConnection, NodeChangeset } from '@angflow/system';
+import { flushed } from '../../testing/flow-test-helpers';
 
 @Component({ selector: 'test-sidebar', standalone: true, template: '' })
 class SidebarComponent {
@@ -20,7 +21,7 @@ class SidebarComponent {
   imports: [NgFlowProviderComponent, NgFlowComponent, SidebarComponent],
   template: `
     <ng-flow-provider>
-      <ng-flow />
+      <ng-flow [defaultNodes]="[]" [defaultEdges]="[]" />
       <test-sidebar />
     </ng-flow-provider>
   `,
@@ -74,13 +75,16 @@ describe('NgFlowProviderComponent state sharing', () => {
     expect(sidebar.flow).toBe(providerService);
   });
 
-  it('sidebar mutations through NgFlowService are visible to the flow', () => {
+  it('sidebar mutations through NgFlowService are visible to the flow', async () => {
     const fixture = TestBed.createComponent(ProviderHostComponent);
     fixture.detectChanges();
     const flow = fixture.debugElement.query(By.directive(NgFlowComponent)).componentInstance as NgFlowComponent;
     const sidebar = fixture.debugElement.query(By.directive(SidebarComponent)).componentInstance as SidebarComponent;
 
+    // Uncontrolled ([defaultNodes]): the queued write is applied on the flush.
     sidebar.flow.setNodes([{ id: 'n1', position: { x: 0, y: 0 }, data: {} } as Node]);
+    expect(flow.store.nodes()).toEqual([]);
+    await flushed();
 
     expect(flow.store.nodes().map((n) => n.id)).toEqual(['n1']);
   });

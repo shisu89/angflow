@@ -629,6 +629,7 @@ export class AngflowAgentBridge {
       const node = validateNodeShape(raw, 'add_node');
       assertNewIds(flow, 'node', [node], 'add_node');
       flow.addNodes(node);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return flow.getNode(node.id) ?? null;
     });
 
@@ -669,6 +670,7 @@ export class AngflowAgentBridge {
         }
       }
       await flow.setNodeGroup(nodeId, groupId);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return { nodeId, groupId };
     });
 
@@ -698,6 +700,7 @@ export class AngflowAgentBridge {
       const edge = validateEdgeShape(requireObject(params, 'edge'), 'add_edge');
       assertNewIds(flow, 'edge', [edge], 'add_edge');
       flow.addEdges(edge);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return flow.getEdge(edge.id) ?? null;
     });
 
@@ -706,6 +709,7 @@ export class AngflowAgentBridge {
       const patch = requireObject(params, 'patch') as Partial<Node>;
       validateStylePatch(patch, 'update_node/patch', 'node');
       flow.updateNode(id, patch);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return flow.getNode(id) ?? null;
     });
 
@@ -714,6 +718,7 @@ export class AngflowAgentBridge {
       const patch = requireObject(params, 'patch') as Partial<Edge>;
       validateStylePatch(patch, 'update_edge/patch', 'edge');
       flow.updateEdge(id, patch);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return flow.getEdge(id) ?? null;
     });
 
@@ -735,6 +740,7 @@ export class AngflowAgentBridge {
         validateNodeShape(n, `set_nodes[${i}]`),
       );
       flow.setNodes(nodes);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
     });
 
     this.handlers.set('set_edges', (flow, params) => {
@@ -742,6 +748,7 @@ export class AngflowAgentBridge {
         validateEdgeShape(e, `set_edges[${i}]`),
       );
       flow.setEdges(edges);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
     });
 
     this.handlers.set('fit_view', async (flow, params) => {
@@ -908,6 +915,7 @@ export class AngflowAgentBridge {
       );
       assertNewIds(flow, 'node', nodes, 'add_nodes');
       flow.addNodes(nodes);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return nodes.map((n) => flow.getNode(n.id)).filter((n): n is Node => !!n);
     });
 
@@ -917,6 +925,7 @@ export class AngflowAgentBridge {
       );
       assertNewIds(flow, 'edge', edges, 'add_edges');
       flow.addEdges(edges);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return edges.map((e) => flow.getEdge(e.id)).filter((e): e is Edge => !!e);
     });
 
@@ -924,6 +933,7 @@ export class AngflowAgentBridge {
       const id = requireString(params, 'id');
       const dataPatch = requireObject(params, 'dataPatch');
       flow.updateNodeData(id, dataPatch);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return flow.getNode(id) ?? null;
     });
 
@@ -931,6 +941,7 @@ export class AngflowAgentBridge {
       const id = requireString(params, 'id');
       const dataPatch = requireObject(params, 'dataPatch');
       flow.updateEdgeData(id, dataPatch);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return flow.getEdge(id) ?? null;
     });
 
@@ -1002,22 +1013,19 @@ export class AngflowAgentBridge {
       };
 
       const results: Array<{ ok: true; value: unknown }> = [];
-      // Runs of non-delete ops stay in one synchronous batch, as before. A delete_elements
-      // op closes the run, awaits its selection (microtasks only) and batches its own
-      // writes; FlowStore.batch is synchronous and must never span an await.
+      // Non-delete ops run synchronously; a delete_elements op awaits its selection
+      // (microtasks only).
       let failure = null as { failedIndex: number; cause: unknown } | null;
       let i = 0;
       while (i < ops.length && !failure) {
-        flow.batch(() => {
-          for (; i < ops.length && ops[i]['op'] !== 'delete_elements'; i++) {
-            try {
-              results.push({ ok: true, value: executeOp(flow, ops[i]) });
-            } catch (err) {
-              failure = { failedIndex: i, cause: err };
-              return;
-            }
+        for (; i < ops.length && ops[i]['op'] !== 'delete_elements'; i++) {
+          try {
+            results.push({ ok: true, value: executeOp(flow, ops[i]) });
+          } catch (err) {
+            failure = { failedIndex: i, cause: err };
+            break;
           }
-        });
+        }
         if (failure || i >= ops.length) break;
         try {
           results.push({ ok: true, value: await executeDeleteOp(flow, ops[i]) });
@@ -1029,10 +1037,9 @@ export class AngflowAgentBridge {
       }
 
       if (failure) {
-        flow.batch(() => {
-          flow.setNodes(snapshot.nodes as Node[]);
-          flow.setEdges(snapshot.edges as Edge[]);
-        });
+        flow.setNodes(snapshot.nodes as Node[]);
+        flow.setEdges(snapshot.edges as Edge[]);
+        flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
         const f = failure as { failedIndex: number; cause: unknown };
         const message = f.cause instanceof Error ? f.cause.message : String(f.cause);
         throw new ApplyChangesError(f.failedIndex, message);
@@ -1052,10 +1059,9 @@ export class AngflowAgentBridge {
       };
       const result = this.history.undo(flowId, steps, current);
       if (result) {
-        flow.batch(() => {
-          flow.setNodes(result.snapshot.nodes as Node[]);
-          flow.setEdges(result.snapshot.edges as Edge[]);
-        });
+        flow.setNodes(result.snapshot.nodes as Node[]);
+        flow.setEdges(result.snapshot.edges as Edge[]);
+        flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       }
       this.emitHistory(flowId);
       const status = this.history.status(flowId);
@@ -1073,10 +1079,9 @@ export class AngflowAgentBridge {
       };
       const result = this.history.redo(flowId, steps, current);
       if (result) {
-        flow.batch(() => {
-          flow.setNodes(result.snapshot.nodes as Node[]);
-          flow.setEdges(result.snapshot.edges as Edge[]);
-        });
+        flow.setNodes(result.snapshot.nodes as Node[]);
+        flow.setEdges(result.snapshot.edges as Edge[]);
+        flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       }
       this.emitHistory(flowId);
       const status = this.history.status(flowId);
@@ -1351,18 +1356,18 @@ async function executeDeleteOp(flow: NgFlowService, op: Record<string, unknown>)
   // edges), but no onBeforeDelete: the batch rolls back by snapshot and the host hook
   // can't take part in that. With no hook getElementsToRemove only yields microtasks,
   // so nothing renders and no user event runs mid-batch.
+  const graph = flow.getStoreGraph();
   const { nodes, edges } = await getElementsToRemove({
     nodesToRemove: nodeIds.map((id) => ({ id })),
     edgesToRemove: edgeIds.map((id) => ({ id })),
-    nodes: flow.getNodes(),
-    edges: flow.getEdges(),
+    nodes: graph.nodes,
+    edges: graph.edges,
   });
   const deadNodes = new Set(nodes.map((n) => n.id));
   const deadEdges = new Set(edges.map((e) => e.id));
-  flow.batch(() => {
-    if (deadNodes.size > 0) flow.setNodes(flow.getNodes().filter((n) => !deadNodes.has(n.id)));
-    if (deadEdges.size > 0) flow.setEdges(flow.getEdges().filter((e) => !deadEdges.has(e.id)));
-  });
+  if (deadNodes.size > 0) flow.setNodes((ns) => ns.filter((n) => !deadNodes.has(n.id)));
+  if (deadEdges.size > 0) flow.setEdges((es) => es.filter((e) => !deadEdges.has(e.id)));
+  flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
   return { deletedNodeIds: [...deadNodes], deletedEdgeIds: [...deadEdges] };
 }
 
@@ -1374,6 +1379,7 @@ function executeOp(flow: NgFlowService, op: Record<string, unknown>): unknown {
       const node = validateNodeShape(op['node'], 'apply_changes/add_node');
       assertNewIds(flow, 'node', [node], 'apply_changes/add_node');
       flow.addNodes(node);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return flow.getNode(node.id) ?? null;
     }
     case 'add_nodes': {
@@ -1395,6 +1401,7 @@ function executeOp(flow: NgFlowService, op: Record<string, unknown>): unknown {
       const edge = validateEdgeShape(op['edge'], 'apply_changes/add_edge');
       assertNewIds(flow, 'edge', [edge], 'apply_changes/add_edge');
       flow.addEdges(edge);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return flow.getEdge(edge.id) ?? null;
     }
     case 'add_edges': {
@@ -1420,6 +1427,7 @@ function executeOp(flow: NgFlowService, op: Record<string, unknown>): unknown {
       if (!flow.getNode(id)) throw new InvalidParamsError(`update_node: node "${id}" not found.`);
       validateStylePatch(patch, 'apply_changes/update_node', 'node');
       flow.updateNode(id, patch as Partial<Node>);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return flow.getNode(id) ?? null;
     }
     case 'update_node_data': {
@@ -1429,6 +1437,7 @@ function executeOp(flow: NgFlowService, op: Record<string, unknown>): unknown {
       if (!dataPatch || typeof dataPatch !== 'object') throw new InvalidParamsError('update_node_data: "dataPatch" must be an object.');
       if (!flow.getNode(id)) throw new InvalidParamsError(`update_node_data: node "${id}" not found.`);
       flow.updateNodeData(id, dataPatch as Record<string, unknown>);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return flow.getNode(id) ?? null;
     }
     case 'update_edge': {
@@ -1439,6 +1448,7 @@ function executeOp(flow: NgFlowService, op: Record<string, unknown>): unknown {
       if (!flow.getEdge(id)) throw new InvalidParamsError(`update_edge: edge "${id}" not found.`);
       validateStylePatch(patch, 'apply_changes/update_edge', 'edge');
       flow.updateEdge(id, patch as Partial<Edge>);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return flow.getEdge(id) ?? null;
     }
     case 'update_edge_data': {
@@ -1448,6 +1458,7 @@ function executeOp(flow: NgFlowService, op: Record<string, unknown>): unknown {
       if (!dataPatch || typeof dataPatch !== 'object') throw new InvalidParamsError('update_edge_data: "dataPatch" must be an object.');
       if (!flow.getEdge(id)) throw new InvalidParamsError(`update_edge_data: edge "${id}" not found.`);
       flow.updateEdgeData(id, dataPatch as Record<string, unknown>);
+      flow.flushQueues(); // TEMP(E2a-1 Task 9): the draft rewrite commits once and settles.
       return flow.getEdge(id) ?? null;
     }
     case 'select_nodes': {

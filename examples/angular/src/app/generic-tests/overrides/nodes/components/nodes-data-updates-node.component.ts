@@ -45,14 +45,12 @@ export class NodesDataUpdatesNodeComponent {
   }
 
   protected move(): void {
-    this.flow.setNodes(
-      this.flow
-        .getNodes()
-        .map((n) => (n.id === 'a' ? { ...n, position: { x: n.position.x + 10, y: n.position.y } } : n)),
+    this.flow.setNodes((nodes) =>
+      nodes.map((n) => (n.id === 'a' ? { ...n, position: { x: n.position.x + 10, y: n.position.y } } : n)),
     );
   }
   protected select(): void {
-    this.flow.setNodes(this.flow.getNodes().map((n) => (n.id === 'a' ? { ...n, selected: !n.selected } : n)));
+    this.flow.setNodes((nodes) => nodes.map((n) => (n.id === 'a' ? { ...n, selected: !n.selected } : n)));
   }
   protected update(): void {
     this.flow.updateNodeData('a', { value: 'updated' });

@@ -27,12 +27,7 @@ import {
   type HandleType,
   type NodeChange,
   type EdgeChange,
-  addChange,
   removeChange,
-  updateChange,
-  dataChange,
-  positionChange,
-  replaceChange,
   changeParentNode,
 } from '@angflow/system';
 
@@ -210,14 +205,19 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     return this.store.nodeLookup.get(id)?.internals?.userNode as NodeType | undefined;
   }
 
-  /** Return all nodes, or just those with matching ids when `ids` is provided. */
+  /**
+   * Return shallow copies (`{ ...node }`) of all nodes, or of just those with matching ids when
+   * `ids` is provided (an angflow extension). Mutating a copy changes nothing in the flow; use
+   * {@link getNode} for the live node object. Ported from React `useReactFlow().getNodes`.
+   */
   getNodes(ids?: string[]): NodeType[] {
     if (ids) {
       return ids
         .map((id) => this.getNode(id))
-        .filter((n): n is NodeType => n !== undefined);
+        .filter((n): n is NodeType => n !== undefined)
+        .map((n) => ({ ...n }));
     }
-    return this.store.nodes();
+    return this.store.nodes().map((n) => ({ ...n }));
   }
 
   /**
@@ -259,63 +259,73 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     return { x, y };
   }
 
-  /** Replace the full `nodes` array. Triggers `(nodesChange)` through the store. */
-  setNodes(nodes: NodeType[]): void {
-    this.store.setNodes(nodes);
-  }
-
-  /** Append one or more nodes to the current array. */
-  addNodes(nodes: NodeType | NodeType[]): void {
-    const toAdd = Array.isArray(nodes) ? nodes : [nodes];
-    if (!toAdd.length) return;
-    this.store.emitNodeChanges(toAdd.map((item) => addChange(item)));
+  /**
+   * Replace the nodes array, or update it with a function of the current nodes. The result is
+   * diffed against the current nodes into `add` / `replace` / `remove` changes; every write in
+   * one tick (`setNodes`, `addNodes`, `updateNode*`, `changeParent`) is folded into a single
+   * changeset. An updater must return a new array rather than mutate the one it receives.
+   *
+   * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
+   * `getNodes()` right after still returns the previous nodes, as in React.
+   *
+   * Ported from React `packages/react/src/hooks/useReactFlow.ts:71-73`.
+   */
+  setNodes(payload: NodeType[] | ((nodes: NodeType[]) => NodeType[])): void {
+    this.store.nodeQueue.push(payload);
   }
 
   /**
-   * Update a single node with a partial (or an updater function, resolved
-   * against the current node first). Other nodes are left untouched; an
-   * unknown id is a no-op.
+   * Append one or more nodes. The flush emits an `add` change per node, carrying a shallow
+   * clone of it.
    *
-   * With `options.replace` and a full node, emits one `'replace'` change.
-   * Otherwise the partial is split as Svelte Flow does, in one changeset:
-   * - a `'position'` change when `position` differs from the current one;
-   * - a `'data'` change replacing `data` when it is present and a new object;
-   * - an `'update'` change carrying the remaining keys, if any. A key set to
-   *   `undefined` there clears that field.
+   * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
+   * `getNodes()` right after still returns the previous nodes, as in React.
+   *
+   * Ported from React `packages/react/src/hooks/useReactFlow.ts:143-146`.
+   */
+  addNodes(payload: NodeType | NodeType[]): void {
+    const newNodes = Array.isArray(payload) ? payload : [payload];
+    this.store.nodeQueue.push((nodes) => [...nodes, ...newNodes]);
+  }
+
+  /**
+   * Update a single node with a partial, or with an updater function resolved against the
+   * node at flush time. The partial is merged shallowly (`{ ...node, ...update }`; a key set to
+   * `undefined` clears that field). With `options.replace` and a full node, the node is
+   * replaced as given. The flush emits one `replace` change for the node. An unknown id is a
+   * no-op.
+   *
+   * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
+   * `getNodes()` right after still returns the previous nodes, as in React.
+   *
+   * Ported from React `packages/react/src/hooks/useReactFlow.ts:98-113`.
    */
   updateNode(
     id: string,
     nodeUpdate: Partial<NodeType> | ((node: NodeType) => Partial<NodeType>),
     options: { replace: boolean } = { replace: false },
   ): void {
-    const current = this.store.nodes().find((n) => n.id === id);
-    if (!current) return;
-    const nextNode = typeof nodeUpdate === 'function' ? nodeUpdate(current) : nodeUpdate;
-
-    const changes: NodeChange<NodeType>[] = [];
-    if (options.replace && isNode<NodeType>(nextNode)) {
-      changes.push(replaceChange(nextNode));
-    } else {
-      const { position, data, ...rest } = nextNode;
-      if (position && (position.x !== current.position.x || position.y !== current.position.y)) {
-        changes.push(positionChange(id, position));
-      }
-      if (data && data !== current.data) {
-        changes.push(dataChange<NodeType['data']>(id, data, true));
-      }
-      if (Object.keys(rest).length > 0) {
-        changes.push(updateChange<NodeType>(id, rest as Partial<NodeType>));
-      }
-    }
-
-    if (changes.length > 0) this.store.emitNodeChanges(changes);
+    this.setNodes((prevNodes) =>
+      prevNodes.map((node) => {
+        if (node.id === id) {
+          const nextNode = typeof nodeUpdate === 'function' ? nodeUpdate(node) : nodeUpdate;
+          return options.replace && isNode<NodeType>(nextNode) ? nextNode : ({ ...node, ...nextNode } as NodeType);
+        }
+        return node;
+      }),
+    );
   }
 
   /**
-   * Update a node's `data`. An updater function receives the current **node**
-   * (not its `data`). Emits a `'data'` change: a shallow merge into the
-   * existing `data`, or a full replacement with `options.replace`. An unknown
-   * id is a no-op.
+   * Update a node's `data`. An updater function receives the current **node** (not its
+   * `data`). The update is merged shallowly into the existing `data`, or replaces it with
+   * `options.replace`. The flush emits one `replace` change for the node. An unknown id is a
+   * no-op.
+   *
+   * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
+   * `getNodes()` right after still returns the previous nodes, as in React.
+   *
+   * Ported from React `packages/react/src/hooks/useReactFlow.ts:253-262`.
    *
    * @example
    * ```typescript
@@ -329,14 +339,29 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     dataUpdate: Partial<NodeType['data']> | ((node: NodeType) => Partial<NodeType['data']>),
     options: { replace: boolean } = { replace: false },
   ): void {
-    const current = this.store.nodes().find((n) => n.id === id);
-    if (!current) return;
-    const nextData = typeof dataUpdate === 'function' ? dataUpdate(current) : dataUpdate;
-    this.store.emitNodeChanges([
-      options.replace
-        ? dataChange<NodeType['data']>(id, nextData as NodeType['data'], true)
-        : dataChange<NodeType['data']>(id, nextData),
-    ]);
+    this.updateNode(
+      id,
+      (node) => {
+        const nextData = typeof dataUpdate === 'function' ? dataUpdate(node) : dataUpdate;
+        return (options.replace
+          ? { ...node, data: nextData }
+          : { ...node, data: { ...node.data, ...nextData } }) as Partial<NodeType>;
+      },
+      options,
+    );
+  }
+
+  /** @internal Flushes the queued node and edge writes synchronously (agent bridge, helpers, tests). */
+  flushQueues(): void {
+    this.store.flushQueues();
+  }
+
+  /**
+   * @internal The live store arrays (not copies), for the agent bridge's drafts and snapshots.
+   * Callers must not mutate them.
+   */
+  getStoreGraph(): { nodes: NodeType[]; edges: EdgeType[] } {
+    return { nodes: this.store.nodes(), edges: this.store.edges() };
   }
 
   /**
@@ -346,9 +371,8 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    * `parentId === null` moves the node to the top level. The new position is
    * computed by `changeParentNode` from `@angflow/system` (origin-corrected
    * with the node's own `origin`, falling back to `nodeOrigin`) and applied
-   * through one `updateNode` call, so the changeset holds an `'update'`
-   * change (`parentId`) and, when the relative position differs, a
-   * `'position'` change. `parentId === nodeId` is a no-op; a missing node
+   * through one `updateNode` call, so it is queued like {@link updateNode} and
+   * the flush emits one `replace` change for the node. `parentId === nodeId` is a no-op; a missing node
    * or parent logs a warning and changes nothing. The caller must avoid
    * cycles (a parent that is a descendant of the node).
    */
@@ -378,7 +402,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    * children's parent-relative positions shift to keep them visually pinned.
    */
   async sizeGroupToChildren(groupId: string, opts?: GroupBoundsOptions): Promise<void> {
-    const children = this.getNodes()
+    const children = this.store.nodes()
       .filter((n) => n.parentId === groupId)
       .map((n) => this.getInternalNode(n.id))
       .filter((n): n is InternalNode<NodeType> => n != null);
@@ -397,6 +421,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
 
     const bounds = getGroupBounds(members, opts);
     this.updateNode(groupId, { width: bounds.width, height: bounds.height } as Partial<NodeType>);
+    this.store.flushQueues(); // TEMP(E2a-1 Task 8): the rewrite computes up front and writes once.
     // animate:false — this is a synchronous pin; tweening would drift the children mid-flight.
     // One combined absolute map: the group's new position + the children's
     // (unchanged) absolutes. toRelativePositions resolves each child against the
@@ -435,19 +460,18 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
       padding: opts?.padding ?? 20,
       headerHeight: opts?.headerHeight ?? 40,
     });
-    // One atomic emission: add the group node and reparent members together.
-    this.store.batch(() => {
-      this.addNodes({
-        id: groupId,
-        type: 'group',
-        position: box.position,
-        width: box.width,
-        height: box.height,
-        data: opts?.label != null ? { label: opts.label } : {},
-        ...(opts?.collapsed != null ? { collapsed: opts.collapsed } : {}),
-      } as unknown as NodeType);
-      for (const m of members) this.updateNode(m.id, { parentId: groupId } as Partial<NodeType>);
-    });
+    // One queued changeset: add the group node and reparent members together.
+    this.addNodes({
+      id: groupId,
+      type: 'group',
+      position: box.position,
+      width: box.width,
+      height: box.height,
+      data: opts?.label != null ? { label: opts.label } : {},
+      ...(opts?.collapsed != null ? { collapsed: opts.collapsed } : {}),
+    } as unknown as NodeType);
+    for (const m of members) this.updateNode(m.id, { parentId: groupId } as Partial<NodeType>);
+    this.store.flushQueues(); // TEMP(E2a-1 Task 8): the rewrite computes up front and writes once.
     await this.setNodePositions(
       { [groupId]: box.position, ...abs },
       { coordinateSpace: 'absolute', animate: false },
@@ -458,8 +482,8 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
   /**
    * Reparent a node into `groupId` (or detach to top-level when `null`), keeping
    * it visually fixed. Caller must ensure no cycle (the agent bridge guards this).
-   * Delegates to {@link changeParent}, so the reparent is one synchronous
-   * changeset; the returned promise is already settled when it resolves.
+   * Delegates to {@link changeParent}, so the reparent is one queued `replace`
+   * change, applied or emitted on the next microtask.
    * Detaching (`null`) a node with `extent: 'parent'` also clears `extent` in
    * that changeset, as {@link dissolveGroup} does: a top-level node cannot use a
    * parent extent (error 005 on every drag frame otherwise).
@@ -504,7 +528,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     const group = this.getNode(groupId);
     if (!group) return [];
     const newParentId = group.parentId;
-    const children = this.getNodes().filter((n) => n.parentId === groupId);
+    const children = this.store.nodes().filter((n) => n.parentId === groupId);
 
     // Capture while the group still exists.
     const raw: Record<string, { parentId?: string; position: XYPosition; extent: NodeType['extent'] }> = {};
@@ -582,6 +606,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
    * crossing-edge rerouting from this flag.
    */
   setNodeCollapsed(id: string, collapsed: boolean): void {
+    this.store.flushQueues(); // TEMP(E2a-1 Task 8): becomes a queued updateNode.
     const current = this.store.nodes().find((n) => n.id === id);
     if (!current) return;
     const next = { ...current, collapsed } as NodeType;
@@ -590,6 +615,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
 
   /** Flip a node's `collapsed` state. No-op for unknown ids. */
   toggleNodeCollapsed(id: string): void {
+    this.store.flushQueues(); // TEMP(E2a-1 Task 8): reads the node before its queued write.
     const current = this.store.nodes().find((n) => n.id === id);
     if (!current) return;
     this.setNodeCollapsed(id, !current.collapsed);
@@ -713,9 +739,9 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     const nodes = this.withLiveMeasurements(
       // Fallback for not-yet-measured nodes: a user NodeType lacks `internals`/`measured`,
       // so it cannot be proven an InternalNode<NodeType>; layout reads only position/id.
-      this.getNodes().map((n) => this.getInternalNode(n.id) ?? (n as unknown as InternalNode<NodeType>)),
+      this.store.nodes().map((n) => this.getInternalNode(n.id) ?? (n as unknown as InternalNode<NodeType>)),
     );
-    const edges = this.withLiveEdgeLabels(this.getEdges());
+    const edges = this.withLiveEdgeLabels(this.store.edges());
     // Omit<O & {animate,coordinateSpace}, 'animate'|'coordinateSpace'> is structurally O but
     // TS can't prove it; the stripped keys are exactly the two we destructured out.
     const positions = await layoutFn(nodes, edges, layoutOpts as unknown as O);
@@ -798,77 +824,94 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     return this.store.edgeLookup.get(id) as EdgeType | undefined;
   }
 
-  /** Return the current edges array. */
+  /**
+   * Return shallow copies (`{ ...edge }`) of all edges. Mutating a copy changes nothing in the
+   * flow; use {@link getEdge} for the live edge object. Ported from React `useReactFlow().getEdges`.
+   */
   getEdges(): EdgeType[] {
-    return this.store.edges();
-  }
-
-  /** Replace the full `edges` array. */
-  setEdges(edges: EdgeType[]): void {
-    this.store.setEdges(edges);
-  }
-
-  /** Append one or more edges to the current array. */
-  addEdges(edges: EdgeType | EdgeType[]): void {
-    const toAdd = Array.isArray(edges) ? edges : [edges];
-    if (!toAdd.length) return;
-    this.store.emitEdgeChanges(toAdd.map((item) => addChange(item)));
+    return this.store.edges().map((e) => ({ ...e }));
   }
 
   /**
-   * Update a single edge with a partial (or an updater function, resolved
-   * against the current edge first). An unknown id is a no-op.
+   * Replace the edges array, or update it with a function of the current edges. Every write in
+   * one tick (`setEdges`, `addEdges`, `updateEdge*`) is folded into one write. A controlled
+   * flow gets one `(edgesChange)` with the `add` / `replace` / `remove` diff (empty when nothing
+   * changed, as in React); an uncontrolled one stores the result and emits nothing.
    *
-   * With `options.replace` and a full edge, emits one `'replace'` change.
-   * Otherwise the partial is split: a `'data'` change replacing `data` when
-   * it is present and a new object, and an `'update'` change carrying the
-   * remaining keys, if any.
+   * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
+   * `getEdges()` right after still returns the previous edges, as in React.
+   *
+   * Ported from React `packages/react/src/hooks/useReactFlow.ts:75-77`.
+   */
+  setEdges(payload: EdgeType[] | ((edges: EdgeType[]) => EdgeType[])): void {
+    this.store.edgeQueue.push(payload);
+  }
+
+  /**
+   * Append one or more edges.
+   *
+   * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
+   * `getEdges()` right after still returns the previous edges, as in React.
+   *
+   * Ported from React `packages/react/src/hooks/useReactFlow.ts:147-150`.
+   */
+  addEdges(payload: EdgeType | EdgeType[]): void {
+    const newEdges = Array.isArray(payload) ? payload : [payload];
+    this.store.edgeQueue.push((edges) => [...edges, ...newEdges]);
+  }
+
+  /**
+   * Update a single edge with a partial, or with an updater function resolved against the
+   * edge at flush time. The partial is merged shallowly (`{ ...edge, ...update }`). With
+   * `options.replace` and a full edge, the edge is replaced as given. A controlled flow gets a
+   * `replace` change for the edge. An unknown id is a no-op.
+   *
+   * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
+   * `getEdges()` right after still returns the previous edges, as in React.
+   *
+   * Ported from React `packages/react/src/hooks/useReactFlow.ts:115-130`.
    */
   updateEdge(
     id: string,
     edgeUpdate: Partial<EdgeType> | ((edge: EdgeType) => Partial<EdgeType>),
     options: { replace: boolean } = { replace: false },
   ): void {
-    const current = this.store.edges().find((e) => e.id === id);
-    if (!current) return;
-    const nextEdge = typeof edgeUpdate === 'function' ? edgeUpdate(current) : edgeUpdate;
-
-    const changes: EdgeChange<EdgeType>[] = [];
-    if (options.replace && isEdge<EdgeType>(nextEdge)) {
-      changes.push(replaceChange(nextEdge));
-    } else {
-      const { data, ...rest } = nextEdge;
-      if (data && data !== current.data) {
-        changes.push(dataChange<NonNullable<EdgeType['data']>>(id, data, true));
-      }
-      if (Object.keys(rest).length > 0) {
-        changes.push(updateChange<EdgeType>(id, rest as Partial<EdgeType>));
-      }
-    }
-
-    if (changes.length > 0) this.store.emitEdgeChanges(changes);
+    this.setEdges((prevEdges) =>
+      prevEdges.map((edge) => {
+        if (edge.id === id) {
+          const nextEdge = typeof edgeUpdate === 'function' ? edgeUpdate(edge) : edgeUpdate;
+          return options.replace && isEdge<EdgeType>(nextEdge) ? nextEdge : ({ ...edge, ...nextEdge } as EdgeType);
+        }
+        return edge;
+      }),
+    );
   }
 
   /**
-   * Update an edge's `data`. An updater function receives the current **edge**
-   * (not its `data`). Emits a `'data'` change: a shallow merge into the
-   * existing `data`, or a full replacement with `options.replace`. An unknown
-   * id is a no-op.
+   * Update an edge's `data`. An updater function receives the current **edge** (not its
+   * `data`). The update is merged shallowly into the existing `data`, or replaces it with
+   * `options.replace`. An unknown id is a no-op.
+   *
+   * Queued: applied (uncontrolled) or emitted (controlled) on the next microtask.
+   * `getEdges()` right after still returns the previous edges, as in React.
+   *
+   * Ported from React `packages/react/src/hooks/useReactFlow.ts:278-287`.
    */
   updateEdgeData(
     id: string,
     dataUpdate: Partial<EdgeType['data']> | ((edge: EdgeType) => Partial<EdgeType['data']>),
     options: { replace: boolean } = { replace: false },
   ): void {
-    const current = this.store.edges().find((e) => e.id === id);
-    if (!current) return;
-    const nextData = typeof dataUpdate === 'function' ? dataUpdate(current) : dataUpdate;
-    type EdgeData = NonNullable<EdgeType['data']>;
-    this.store.emitEdgeChanges([
-      options.replace
-        ? dataChange<EdgeData>(id, nextData as EdgeData, true)
-        : dataChange<EdgeData>(id, nextData as Partial<EdgeData>),
-    ]);
+    this.updateEdge(
+      id,
+      (edge) => {
+        const nextData = typeof dataUpdate === 'function' ? dataUpdate(edge) : dataUpdate;
+        return (options.replace
+          ? { ...edge, data: nextData }
+          : { ...edge, data: { ...edge.data, ...nextData } }) as Partial<EdgeType>;
+      },
+      options,
+    );
   }
 
   /**
@@ -904,16 +947,6 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
         this.store.emitEdgeChanges(changes as EdgeChange<EdgeType>[]);
       }
     });
-  }
-
-  // ── Batch ─────────────────────────────────────────────────────────────
-
-  /**
-   * Coalesce multiple setNodes/setEdges calls into a single reactivity cycle.
-   * Prevents intermediate renders when updating both nodes and edges together.
-   */
-  batch(fn: () => void): void {
-    this.store.batch(fn);
   }
 
   // ── Delete ────────────────────────────────────────────────────────────
@@ -1112,14 +1145,15 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
   // ── Serialization ─────────────────────────────────────────────────────
 
   /**
-   * Snapshot of `{ nodes, edges, viewport }` suitable for persistence.
-   * Feed the result back into `[nodes]` / `[edges]` / `[viewport]` bindings
-   * (or `setNodes` / `setEdges` / `setViewport`) to restore.
+   * Snapshot of `{ nodes, edges, viewport }` suitable for persistence. The nodes and edges are
+   * shallow copies, as in React (`useReactFlow.ts:151-165`). Feed the result back into
+   * `[nodes]` / `[edges]` / `[viewport]` bindings (or `setNodes` / `setEdges` / `setViewport`)
+   * to restore.
    */
   toObject() {
     return {
-      nodes: this.store.nodes(),
-      edges: this.store.edges(),
+      nodes: this.store.nodes().map((n) => ({ ...n })),
+      edges: this.store.edges().map((e) => ({ ...e })),
       viewport: this.store.viewport(),
     };
   }
@@ -1158,28 +1192,19 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
 
   /**
    * Returns a signal with the user node for a given ID (`undefined` when missing).
-   * Notifies when the node object, its `position` or its `dragging` flag changes
-   * (the drag fast path mutates nodes in place), not when other nodes change.
-   * Equivalent to React's `useNode()`.
+   * Notifies when that node object is replaced (every change to a node, a drag
+   * move included, produces a new object), not when other nodes change, and not
+   * on measurement alone (`measured` lives on the internal node).
+   * Equivalent to React's `useNode()`, which reads `nodeLookup.get(id).internals.userNode`.
    */
   selectNode(nodeId: string): Signal<NodeType | undefined> {
-    // The drag fast path mutates the user node in place (assigning fresh
-    // `position` objects and a new `dragging` value), so the node's identity
-    // alone misses moves. Track a snapshot of those fields, then notify
-    // whenever the snapshot changes.
-    const snapshot = computed(
-      () => {
-        // nodes() is read for the dependency only. setNodes updates the lookup
-        // before writing nodes(), and its internals.userNode is the very object
-        // held in nodes() (the fast path mutates that same object), so the O(1)
-        // lookup returns what find() would.
-        this.store.nodes();
-        const node = this.store.nodeLookup.get(nodeId)?.internals.userNode;
-        return [node, node?.position, node?.dragging] as const;
-      },
-      { equal: (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] },
-    );
-    return computed(() => snapshot()[0], { equal: () => false });
+    return computed(() => {
+      // nodes() is read for the dependency only. setNodes updates the lookup
+      // before writing nodes(), and its internals.userNode is the very object
+      // held in nodes(), so the O(1) lookup returns what find() would.
+      this.store.nodes();
+      return this.store.nodeLookup.get(nodeId)?.internals.userNode as NodeType | undefined;
+    });
   }
 
   /**
@@ -1199,54 +1224,35 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
   /**
    * Returns a signal with the internal nodes for the given IDs, in the given
    * order. Duplicate IDs are collapsed and missing IDs are skipped. Notifies when
-   * a tracked node, its position or its `dragging` flag changes.
+   * a tracked internal node is replaced (a move, a drag flag, a measurement) or
+   * the set of found nodes changes, compared shallowly as React's `useShallow`.
    * Equivalent to React's `useInternalNodes()`.
    */
   selectInternalNodes(nodeIds: readonly string[]): Signal<InternalNode<NodeType>[]> {
-    // Snapshot of each node plus the fields the drag fast path writes in place
-    // (position, positionAbsolute, dragging); see selectNode.
-    const snapshot = computed(
-      () => {
-        this.store.version();
-        const flat: unknown[] = [];
-        for (const id of new Set(nodeIds)) {
-          const node = this.store.nodeLookup.get(id) as InternalNode<NodeType> | undefined;
-          if (node) // positionAbsolute is compared by value: updateAbsolutePositions reassigns a fresh
-          // object for every root node on parented moves.
-          flat.push(node, node.position, node.internals?.positionAbsolute?.x, node.internals?.positionAbsolute?.y, node.dragging);
-        }
-        return flat;
-      },
-      { equal: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) },
-    );
     return computed(
       () => {
-        const flat = snapshot();
+        this.store.version();
         const result: InternalNode<NodeType>[] = [];
-        for (let i = 0; i < flat.length; i += 5) result.push(flat[i] as InternalNode<NodeType>);
+        for (const id of new Set(nodeIds)) {
+          const node = this.store.nodeLookup.get(id) as InternalNode<NodeType> | undefined;
+          if (node) result.push(node);
+        }
         return result;
       },
-      { equal: () => false },
+      { equal: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) },
     );
   }
 
   /**
-   * Returns a signal with the internal node for a given ID.
+   * Returns a signal with the internal node for a given ID. Notifies when that
+   * internal node is replaced (a move, a drag flag, a measurement).
    * Equivalent to React's `useInternalNode()`.
    */
   selectInternalNode(nodeId: string): Signal<InternalNode<NodeType> | undefined> {
-    // See selectNode: the drag fast path mutates in place, so track the fields it writes.
-    const snapshot = computed(
-      () => {
-        this.store.version();
-        const node = this.store.nodeLookup.get(nodeId) as InternalNode<NodeType> | undefined;
-        // positionAbsolute by value: updateAbsolutePositions reassigns a fresh object per root node.
-        const abs = node?.internals?.positionAbsolute;
-        return [node, node?.position, abs?.x, abs?.y, node?.dragging] as const;
-      },
-      { equal: (a, b) => a.every((v, i) => v === b[i]) },
-    );
-    return computed(() => snapshot()[0], { equal: () => false });
+    return computed(() => {
+      this.store.version();
+      return this.store.nodeLookup.get(nodeId) as InternalNode<NodeType> | undefined;
+    });
   }
 
   /**

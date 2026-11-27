@@ -167,13 +167,18 @@ export type DeleteElementsOptions = {
 };
 
 /**
- * The NgFlowInstance provides programmatic access to the flow.
+ * The NgFlowInstance provides programmatic access to the flow. Its general helpers follow React's
+ * `GeneralHelpers` (`packages/react/src/types/instance.ts:24-89`): node and edge writes are queued
+ * and folded into one changeset per tick.
  */
 export type NgFlowInstance<NodeType extends Node = Node, EdgeType extends Edge = Edge> = ViewportHelperFunctions & {
   // Node operations
+  /** Shallow copies of the nodes. */
   getNodes: () => NodeType[];
-  setNodes: (nodes: NodeType[]) => void;
-  addNodes: (nodes: NodeType | NodeType[]) => void;
+  /** Queued: the array, or an updater of the current nodes; flushed on the next microtask. */
+  setNodes: (payload: NodeType[] | ((nodes: NodeType[]) => NodeType[])) => void;
+  /** Queued, like `setNodes`. */
+  addNodes: (payload: NodeType[] | NodeType) => void;
   getNode: (id: string) => NodeType | undefined;
   getInternalNode: (id: string) => InternalNode<NodeType> | undefined;
   updateNode: (
@@ -190,9 +195,12 @@ export type NgFlowInstance<NodeType extends Node = Node, EdgeType extends Edge =
   changeParent: (nodeId: string, parentId: string | null) => void;
 
   // Edge operations
+  /** Shallow copies of the edges. */
   getEdges: () => EdgeType[];
-  setEdges: (edges: EdgeType[]) => void;
-  addEdges: (edges: EdgeType | EdgeType[]) => void;
+  /** Queued: the array, or an updater of the current edges; flushed on the next microtask. */
+  setEdges: (payload: EdgeType[] | ((edges: EdgeType[]) => EdgeType[])) => void;
+  /** Queued, like `setEdges`. */
+  addEdges: (payload: EdgeType[] | EdgeType) => void;
   getEdge: (id: string) => EdgeType | undefined;
   updateEdge: (
     id: string,

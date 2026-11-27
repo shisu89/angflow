@@ -6,8 +6,7 @@ import {
   MiniMapComponent,
   PanelComponent,
 } from '@angflow/angular';
-import type { Node, Edge, Connection, NodeChangeset, EdgeChangeset } from '@angflow/angular';
-import { addEdge } from '@angflow/system';
+import type { Node } from '@angflow/angular';
 import { ExampleCardComponent } from '@examples-shared/example-card.component';
 
 const A: Node = { id: 'a', data: { label: 'A' }, position: { x: 250, y:   5 } };
@@ -28,17 +27,14 @@ const C: Node = { id: 'c', data: { label: 'C' }, position: { x: 400, y: 100 } };
   template: `
     <app-example-card
       title="Set nodes batching"
-      description="Dispatch many rapid node/edge mutations in a single synchronous burst. The store batches them into one render cycle so the flow stays responsive even under heavy programmatic updates."
+      description="Dispatch many rapid node/edge mutations in a single synchronous burst. NgFlowService queues them, as React's useReactFlow does, and folds every write of one tick into a single changeset."
     >
       <ng-flow
-        [nodes]="nodes"
-        [edges]="edges"
+        [defaultNodes]="[]"
+        [defaultEdges]="[]"
         [minZoom]="0.2"
         [maxZoom]="4"
         [fitView]="true"
-        (nodesChange)="onNodesChange($event)"
-        (edgesChange)="onEdgesChange($event)"
-        (connect)="onConnect($event)"
       >
         <ng-flow-background variant="dots" />
         <ng-flow-minimap />
@@ -67,24 +63,21 @@ const C: Node = { id: 'c', data: { label: 'C' }, position: { x: 400, y: 100 } };
 export class SetNodesBatchingExampleComponent {
   private readonly flow = viewChild.required(NgFlowComponent);
 
-  nodes: Node[] = [];
-  edges: Edge[] = [];
-
-  onNodesChange(changes: NodeChangeset): void { this.nodes = changes.applyTo(this.nodes); }
-  onEdgesChange(changes: EdgeChangeset): void { this.edges = changes.applyTo(this.edges); }
-  onConnect(connection: Connection): void { this.edges = addEdge(connection, this.edges) as Edge[]; }
-
+  // Ported from examples/react/src/examples/SetNodesBatching: the flow is uncontrolled
+  // ([defaultNodes]), and every write below is queued and flushed once per tick.
   queueMultipleSetNodes(): void {
-    // Simulate the React example's 4 rapid setNodes by reassigning 4 times in a synchronous burst.
-    this.nodes = [A];
-    this.nodes = [...this.nodes, B];
-    this.nodes = [...this.nodes, C];
-    this.nodes = this.nodes.map((n) => n.id === 'a' ? { ...n, position: { x: n.position.x + 20, y: n.position.y + 20 } } : n);
-    // Edges recreated (connect to form a path)
-    this.edges = [
+    const flow = this.flow().service;
+    flow.setNodes([A]);
+    flow.setNodes((nodes) => [...nodes, B]);
+    flow.setNodes((nodes) => [...nodes, C]);
+    flow.setNodes((nodes) =>
+      nodes.map((n) => (n.id === 'a' ? { ...n, position: { x: n.position.x + 20, y: n.position.y + 20 } } : n)),
+    );
+    // angflow extra: edges forming a path, for the updateEdge burst.
+    flow.setEdges([
       { id: 'a-b', source: 'a', target: 'b' },
       { id: 'b-c', source: 'b', target: 'c' },
-    ];
+    ]);
   }
 
   queueMultipleUpdateNodes(): void {
@@ -100,11 +93,11 @@ export class SetNodesBatchingExampleComponent {
 
   updateNodeDataBurst(): void {
     const flow = this.flow().service;
-    this.nodes.forEach((n) => flow.updateNodeData(n.id, { label: 'node update' }));
+    flow.getNodes().forEach((n) => flow.updateNodeData(n.id, { label: 'node update' }));
   }
 
   updateEdgeBurst(): void {
     const flow = this.flow().service;
-    this.edges.forEach((e) => flow.updateEdge(e.id, { label: 'edge update' }));
+    flow.getEdges().forEach((e) => flow.updateEdge(e.id, { label: 'edge update' }));
   }
 }
