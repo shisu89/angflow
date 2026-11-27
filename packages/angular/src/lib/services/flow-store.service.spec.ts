@@ -5,6 +5,7 @@ import { NodeChangeset, EdgeChangeset } from '@angflow/system';
 import { FlowStore } from './flow-store.service';
 import { getCollapsedHiddenIds } from '../graph/collapse';
 import type { Node, Edge } from '../types';
+import { seedUncontrolled } from '../testing/flow-test-helpers';
 import { Position, initialConnection, getViewportForBounds, type HandleBounds } from '@angflow/system';
 
 vi.mock('../graph/collapse', { spy: true });
@@ -39,6 +40,7 @@ describe('FlowStore', () => {
 
   beforeEach(() => {
     store = new FlowStore();
+    seedUncontrolled(store);
   });
 
   it('snapshots activation-key and selection-auto-pan state', () => {
@@ -1286,6 +1288,7 @@ describe('viewport helpers report interruption', () => {
   let store: FlowStore;
   beforeEach(() => {
     store = new FlowStore();
+    seedUncontrolled(store);
     store.width.set(800);
     store.height.set(600);
   });
@@ -1327,6 +1330,7 @@ describe('shared fit promise', () => {
 
   beforeEach(() => {
     store = new FlowStore();
+    seedUncontrolled(store);
     store.width.set(800);
     store.height.set(600);
     store.setNodes([
@@ -1494,6 +1498,7 @@ describe('tweenNodePositions', () => {
 
   it('interpolates positions each frame and lands exactly on the target', async () => {
     const store = new FlowStore();
+    seedUncontrolled(store);
     store.setNodes([makeNode('a')]);
     const done = store.tweenNodePositions({ a: { x: 100, y: 50 } }, 100);
 
@@ -1510,6 +1515,7 @@ describe('tweenNodePositions', () => {
 
   it('emits position changes through the change pipeline while tweening', () => {
     const store = new FlowStore();
+    seedUncontrolled(store);
     store.setNodes([makeNode('a')]);
     const seen: NodeChange[] = [];
     store.onNodesChange = (changes) => seen.push(...changes.toArray());
@@ -1521,6 +1527,7 @@ describe('tweenNodePositions', () => {
 
   it('a user drag cancels that node\'s tween', async () => {
     const store = new FlowStore();
+    seedUncontrolled(store);
     store.setNodes([makeNode('a'), makeNode('b')]);
     const done = store.tweenNodePositions({ a: { x: 100, y: 0 }, b: { x: 0, y: 100 } }, 100);
 
@@ -1538,6 +1545,7 @@ describe('tweenNodePositions', () => {
 
   it('retargeting replaces the tween from the current interpolated position', () => {
     const store = new FlowStore();
+    seedUncontrolled(store);
     store.setNodes([makeNode('a')]);
     store.tweenNodePositions({ a: { x: 100, y: 0 } }, 100);
     tick(50);
@@ -1550,6 +1558,7 @@ describe('tweenNodePositions', () => {
 
   it('resolves immediately for unknown ids or already-at-target positions', async () => {
     const store = new FlowStore();
+    seedUncontrolled(store);
     store.setNodes([makeNode('a')]);
     await store.tweenNodePositions({ nope: { x: 1, y: 1 }, a: { x: 0, y: 0 } }, 100);
     expect(frames.length).toBe(0); // no loop started
@@ -1557,6 +1566,7 @@ describe('tweenNodePositions', () => {
 
   it('tweens child nodes in parent-relative space (no first-frame jump)', async () => {
     const store = new FlowStore();
+    seedUncontrolled(store);
     store.setNodes([
       makeNode('p', { position: { x: 100, y: 100 } }),
       makeNode('c', { position: { x: 10, y: 10 }, parentId: 'p' } as Partial<Node> as Node),
@@ -1573,6 +1583,7 @@ describe('tweenNodePositions', () => {
 
   it('ignores tweens started after destroy and leaves no frame queued', async () => {
     const store = new FlowStore();
+    seedUncontrolled(store);
     store.setNodes([makeNode('a')]);
     store.ngOnDestroy();
     await store.tweenNodePositions({ a: { x: 100, y: 0 } }, 100);
@@ -1582,6 +1593,7 @@ describe('tweenNodePositions', () => {
 
   it('ngOnDestroy mid-tween resolves waiters; leftover frame is a no-op', async () => {
     const store = new FlowStore();
+    seedUncontrolled(store);
     store.setNodes([makeNode('a')]);
     const done = store.tweenNodePositions({ a: { x: 100, y: 0 } }, 100);
     tick(50);
@@ -1595,6 +1607,7 @@ describe('tweenNodePositions', () => {
 
   it('skips nodes that are mid-drag (drag owns the position)', () => {
     const store = new FlowStore();
+    seedUncontrolled(store);
     store.setNodes([makeNode('a'), makeNode('b')]);
     store.nodeLookup.get('a')!.dragging = true;
     store.tweenNodePositions({ a: { x: 100, y: 0 }, b: { x: 0, y: 100 } }, 100);
@@ -1607,6 +1620,7 @@ describe('tweenNodePositions', () => {
 describe('animate signal helpers', () => {
   it('animationEnabled reflects the animate signal', () => {
     const store = new FlowStore();
+    seedUncontrolled(store);
     expect(store.animationEnabled()).toBe(false);
     store.animate.set(true);
     expect(store.animationEnabled()).toBe(true);
@@ -1615,6 +1629,7 @@ describe('animate signal helpers', () => {
   });
   it('animationDuration defaults to 300 and honors the override', () => {
     const store = new FlowStore();
+    seedUncontrolled(store);
     expect(store.animationDuration()).toBe(300);
     store.animate.set({ duration: 200 });
     expect(store.animationDuration()).toBe(200);
@@ -1626,6 +1641,7 @@ describe('collapse computeds', () => {
 
   beforeEach(() => {
     store = new FlowStore();
+    seedUncontrolled(store);
   });
 
   it('visibleNodes excludes descendants of a collapsed parent', () => {
@@ -1666,6 +1682,7 @@ describe('displayEdges reactivity on node drag', () => {
 
   beforeEach(() => {
     store = new FlowStore();
+    seedUncontrolled(store);
   });
 
   // Regression: a node position change (drag/tween bumps `version`) must yield a
@@ -1691,7 +1708,10 @@ describe('displayEdges reactivity on node drag', () => {
 
 describe('position fast-path absolute positions', () => {
   let store: FlowStore;
-  beforeEach(() => { store = new FlowStore(); });
+  beforeEach(() => {
+    store = new FlowStore();
+    seedUncontrolled(store);
+  });
 
   it('recomputes positionAbsolute for a parented node on a position change', () => {
     store.setNodes([
@@ -1715,6 +1735,7 @@ describe('selection does not mutate internal state (#6097)', () => {
   let store: FlowStore;
   beforeEach(() => {
     store = new FlowStore();
+    seedUncontrolled(store);
   });
 
   function rejectSelect(): void {

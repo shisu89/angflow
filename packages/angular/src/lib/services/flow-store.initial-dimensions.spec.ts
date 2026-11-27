@@ -4,6 +4,7 @@ import { provideZonelessChangeDetection } from '@angular/core';
 import type { InternalNodeUpdate, NodeChange } from '@angflow/system';
 import { FlowStore } from './flow-store.service';
 import type { Node } from '../types';
+import { seedUncontrolled } from '../testing/flow-test-helpers';
 
 function makeDom(): HTMLDivElement {
   const domNode = document.createElement('div');
@@ -54,6 +55,7 @@ describe('initial dimensions flag reaches Angular consumers', () => {
       providers: [provideZonelessChangeDetection(), FlowStore],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
 
     captured = [];
     // Middleware runs at the top of emitNodeChanges — the same batch a
@@ -119,6 +121,7 @@ describe('updateNodeInternals notifies edge consumers', () => {
   // Otherwise edges keep the old handle bounds until some unrelated update.
   it('bumps version when a forced re-measure updates handle bounds without a size change', () => {
     const store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     store.domNode.set(makeDom());
     store.setNodes([node('a')]);
     const nodeEl = makeNodeEl(200, 200);

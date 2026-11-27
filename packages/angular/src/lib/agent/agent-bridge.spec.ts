@@ -10,6 +10,7 @@ import type { AgentOutbound, AgentTransport, AgentInbound, AgentResponse } from 
 import type { Node, Edge } from '../types';
 import type { AgentLayoutFn } from '../types/node-template';
 import { getElementsToRemove } from '@angflow/system';
+import { seedUncontrolled, flushed } from '../testing/flow-test-helpers';
 
 // Pass-through spy, so a test can make apply_changes' delete op fail.
 vi.mock('@angflow/system', async (importOriginal) => {
@@ -62,6 +63,7 @@ function setup(transports: AgentTransport[] = []): {
       providers: [FlowStore, NgFlowService],
       parent: TestBed.inject(Injector),
     });
+    seedUncontrolled(child.get(FlowStore));
     return child.get(NgFlowService);
   };
 
@@ -85,6 +87,7 @@ function setupWithLayout(layout: AgentLayoutFn, transports: AgentTransport[] = [
       providers: [FlowStore, NgFlowService],
       parent: TestBed.inject(Injector),
     });
+    seedUncontrolled(child.get(FlowStore));
     return child.get(NgFlowService);
   };
   return { bridge, newFlow };
@@ -165,6 +168,7 @@ describe('AngflowAgentBridge', () => {
     it('omitting flowId works when exactly one flow is registered', async () => {
       const flow = newFlow();
       flow.setNodes([makeNode('a')]);
+      await flushed();
       bridge.register('only', flow);
 
       const res = await transport.call('get_nodes');
@@ -202,6 +206,7 @@ describe('AngflowAgentBridge', () => {
 
     it('add_edge mutates the flow', async () => {
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       await transport.call('add_edge', {
         edge: { id: 'e', source: 'a', target: 'b' },
       });
@@ -210,6 +215,7 @@ describe('AngflowAgentBridge', () => {
 
     it('update_node merges patch', async () => {
       flow.setNodes([makeNode('n1', { data: { label: 'old' } })]);
+      await flushed();
       await transport.call('update_node', {
         id: 'n1',
         patch: { data: { label: 'new' } },
@@ -219,7 +225,9 @@ describe('AngflowAgentBridge', () => {
 
     it('delete_elements cascades edges of deleted nodes', async () => {
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       flow.setEdges([{ id: 'e', source: 'a', target: 'b' } as Edge]);
+      await flushed();
 
       const res = await transport.call('delete_elements', { nodeIds: ['a'] });
       expect('result' in res && (res.result as { deletedEdgeIds: string[] }).deletedEdgeIds).toEqual(['e']);
@@ -229,13 +237,16 @@ describe('AngflowAgentBridge', () => {
 
     it('delete_elements cascades to descendants and reports every deleted id', async () => {
       flow.setNodes([makeNode('p'), makeNode('c', { parentId: 'p' }), makeNode('x', { deletable: false })]);
+      await flushed();
       flow.setEdges([{ id: 'c-x', source: 'c', target: 'x' } as Edge]);
+      await flushed();
       const res = await transport.call('delete_elements', { nodeIds: ['p', 'x', 'ghost'] });
       expect('result' in res && res.result).toEqual({ deletedNodeIds: ['p', 'c'], deletedEdgeIds: ['c-x'] });
     });
 
     it('get_state returns nodes, edges, viewport', async () => {
       flow.setNodes([makeNode('a')]);
+      await flushed();
       const res = await transport.call('get_state');
       expect('result' in res).toBe(true);
       const state = (res as { result: { nodes: Node[]; edges: Edge[]; viewport: unknown } }).result;
@@ -302,6 +313,7 @@ describe('AngflowAgentBridge', () => {
       transport.events.length = 0;
 
       flow.setNodes([makeNode('a')]);
+      await flushed();
       await flushEffects();
 
       const stateEvents = transport.events.filter(
@@ -315,6 +327,7 @@ describe('AngflowAgentBridge', () => {
     it('emits flow.state for update_node_data (data-only mutation)', async () => {
       const flow = newFlow();
       flow.setNodes([{ ...makeNode('n1'), data: { count: 0 } } as Node]);
+      await flushed();
       bridge.register('f', flow);
       await flushEffects();
       transport.events.length = 0;
@@ -333,7 +346,9 @@ describe('AngflowAgentBridge', () => {
     it('emits flow.state for update_edge_data (data-only mutation)', async () => {
       const flow = newFlow();
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       flow.setEdges([{ id: 'e', source: 'a', target: 'b', data: { x: 1 } } as Edge]);
+      await flushed();
       bridge.register('f', flow);
       await flushEffects();
       transport.events.length = 0;
@@ -352,6 +367,7 @@ describe('AngflowAgentBridge', () => {
     it('emits flow.state when toggling node.hidden via update_node', async () => {
       const flow = newFlow();
       flow.setNodes([makeNode('n1')]);
+      await flushed();
       bridge.register('f', flow);
       await flushEffects();
       transport.events.length = 0;
@@ -368,6 +384,7 @@ describe('AngflowAgentBridge', () => {
     it('emits flow.state for a position-only change (drag fast-path)', async () => {
       const flow = newFlow();
       flow.setNodes([makeNode('a')]);
+      await flushed();
       bridge.register('f', flow);
       await flushEffects();
       transport.events.length = 0;
@@ -395,6 +412,7 @@ describe('AngflowAgentBridge', () => {
 
       // Schedule the watcher effect: signal write → effect dirty.
       flow.setNodes([makeNode('a')]);
+      await flushed();
       // Run the effect (which queues an emit microtask) WITHOUT draining
       // the queued microtask. Then unregister before the microtask runs.
       TestBed.tick();
@@ -416,8 +434,11 @@ describe('AngflowAgentBridge', () => {
       transport.events.length = 0;
 
       flow.setNodes([makeNode('a')]);
+      await flushed();
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       flow.setNodes([makeNode('a'), makeNode('b'), makeNode('c')]);
+      await flushed();
       await flushEffects();
 
       const stateEvents = transport.events.filter(
@@ -536,6 +557,7 @@ describe('AngflowAgentBridge', () => {
 
     it('add_edges appends multiple edges', async () => {
       flow.setNodes([makeNode('a'), makeNode('b'), makeNode('c')]);
+      await flushed();
       await transport.call('add_edges', {
         edges: [
           { id: 'a-b', source: 'a', target: 'b' },
@@ -547,13 +569,16 @@ describe('AngflowAgentBridge', () => {
 
     it('update_node_data merges into node.data only', async () => {
       flow.setNodes([{ ...makeNode('n'), data: { x: 1, y: 2 } } as Node]);
+      await flushed();
       await transport.call('update_node_data', { id: 'n', dataPatch: { y: 99, z: 3 } });
       expect(flow.getNode('n')?.data).toEqual({ x: 1, y: 99, z: 3 });
     });
 
     it('update_edge_data merges into edge.data only', async () => {
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       flow.setEdges([{ id: 'e', source: 'a', target: 'b', data: { a: 1 } } as Edge]);
+      await flushed();
       await transport.call('update_edge_data', { id: 'e', dataPatch: { b: 2 } });
       expect(flow.getEdge('e')?.data).toEqual({ a: 1, b: 2 });
     });
@@ -561,14 +586,16 @@ describe('AngflowAgentBridge', () => {
 
   describe('selection tools', () => {
     let flow: NgFlowService;
-    beforeEach(() => {
+    beforeEach(async () => {
       flow = newFlow();
       bridge.register('f', flow);
       flow.setNodes([makeNode('a'), makeNode('b'), makeNode('c')]);
+      await flushed();
       flow.setEdges([
         { id: 'a-b', source: 'a', target: 'b' } as Edge,
         { id: 'b-c', source: 'b', target: 'c' } as Edge,
       ]);
+      await flushed();
     });
 
     it('select_nodes replaces selection by default', async () => {
@@ -602,7 +629,7 @@ describe('AngflowAgentBridge', () => {
   describe('read / geometry tools', () => {
     let flow: NgFlowService;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       flow = newFlow();
       bridge.register('f', flow);
       flow.setNodes([
@@ -610,10 +637,12 @@ describe('AngflowAgentBridge', () => {
         { ...makeNode('b'), position: { x: 200, y: 0 }, width: 100, height: 50 },
         { ...makeNode('c'), position: { x: 400, y: 0 }, width: 100, height: 50 },
       ] as Node[]);
+      await flushed();
       flow.setEdges([
         { id: 'a-b', source: 'a', target: 'b' },
         { id: 'b-c', source: 'b', target: 'c' },
       ] as Edge[]);
+      await flushed();
     });
 
     it('get_outgoers returns downstream neighbors', async () => {
@@ -705,11 +734,13 @@ describe('AngflowAgentBridge', () => {
     let flow: NgFlowService;
     const N = (id: string) => ({ id, position: { x: 0, y: 0 }, data: {} });
     const errOf = (res: unknown) => (res as { error: { code: number; message: string } }).error;
-    beforeEach(() => {
+    beforeEach(async () => {
       flow = newFlow();
       bridge.register('f', flow);
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       flow.setEdges([{ id: 'e', source: 'a', target: 'b' } as Edge]);
+      await flushed();
     });
 
     it('add_node / add_nodes reject an existing node id', async () => {
@@ -805,6 +836,7 @@ describe('AngflowAgentBridge', () => {
 
     it('rolls back on bad op and returns failedIndex', async () => {
       flow.setNodes([makeNode('a')]);
+      await flushed();
       await flushEffects();
       transport.events.length = 0;
 
@@ -827,6 +859,7 @@ describe('AngflowAgentBridge', () => {
 
     it('warns once when delete_elements is used inside apply_changes with onBeforeDelete set', async () => {
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       // Register an onBeforeDelete hook on the store.
       const store = (flow as unknown as { store: { onBeforeDelete: unknown } }).store;
       store.onBeforeDelete = () => true;
@@ -851,6 +884,7 @@ describe('AngflowAgentBridge', () => {
 
     it('does not warn about onBeforeDelete bypass when no hook is registered', async () => {
       flow.setNodes([makeNode('a')]);
+      await flushed();
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       try {
         await transport.call('apply_changes', {
@@ -867,6 +901,7 @@ describe('AngflowAgentBridge', () => {
 
     it('apply_changes with select_nodes inside does not throw', async () => {
       flow.setNodes([makeNode('a')]);
+      await flushed();
       const res = await transport.call('apply_changes', {
         ops: [
           { op: 'add_node', node: { id: 'b', position: { x: 0, y: 0 }, data: {} } },
@@ -881,7 +916,9 @@ describe('AngflowAgentBridge', () => {
 
     it('delete_elements op cascades, skips deletable: false, and reports actually-deleted ids', async () => {
       flow.setNodes([makeNode('p'), makeNode('c', { parentId: 'p' }), makeNode('x', { deletable: false })]);
+      await flushed();
       flow.setEdges([{ id: 'c-x', source: 'c', target: 'x' } as Edge, { id: 'locked', source: 'p', target: 'x', deletable: false } as Edge]);
+      await flushed();
       const res = await transport.call('apply_changes', { ops: [{ op: 'delete_elements', nodeIds: ['p', 'x', 'ghost'] }] });
       expect(ok(res)[0].value).toEqual({ deletedNodeIds: ['p', 'c'], deletedEdgeIds: ['c-x'] });
       expect(flow.getNodes().map((n) => n.id)).toEqual(['x']);
@@ -903,7 +940,9 @@ describe('AngflowAgentBridge', () => {
 
     it('rolls back a cascaded delete when a later op fails', async () => {
       flow.setNodes([makeNode('p'), makeNode('c', { parentId: 'p' })]);
+      await flushed();
       flow.setEdges([{ id: 'pc', source: 'p', target: 'c' } as Edge]);
+      await flushed();
       const res = await transport.call('apply_changes', {
         ops: [{ op: 'delete_elements', nodeIds: ['p'] }, { op: 'update_node', id: 'missing', patch: {} }],
       });
@@ -914,6 +953,7 @@ describe('AngflowAgentBridge', () => {
 
     it('still emits a single flow.state for a batch containing a delete op', async () => {
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       await flushEffects();
       transport.events.length = 0;
       await transport.call('apply_changes', {
@@ -940,6 +980,7 @@ describe('AngflowAgentBridge', () => {
 
     it('rolls back and reports failedIndex when the delete op\'s selection rejects', async () => {
       flow.setNodes([makeNode('a')]);
+      await flushed();
       vi.mocked(getElementsToRemove).mockRejectedValueOnce(new Error('selection failed'));
       const res = await transport.call('apply_changes', {
         ops: [
@@ -958,6 +999,7 @@ describe('AngflowAgentBridge', () => {
 
     it('does not call onBeforeDelete inside apply_changes', async () => {
       flow.setNodes([makeNode('a')]);
+      await flushed();
       const hook = vi.fn().mockResolvedValue(false);
       (flow as unknown as { store: { onBeforeDelete: unknown } }).store.onBeforeDelete = hook;
       vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -1117,6 +1159,7 @@ describe('AngflowAgentBridge', () => {
       const flow = nf();
       b.register('main', flow);
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       const result = (await b.callTool('layout_nodes', { fitView: false })) as {
         positions: Record<string, { x: number; y: number }>;
       };
@@ -1135,10 +1178,12 @@ describe('AngflowAgentBridge', () => {
       const flow = nf();
       b.register('main', flow);
       flow.setNodes([makeNode('a'), makeNode('b'), makeNode('c', { position: { x: 9, y: 9 } })]);
+      await flushed();
       flow.setEdges([
         { id: 'e1', source: 'a', target: 'b' } as Edge,
         { id: 'e2', source: 'b', target: 'c' } as Edge,
       ]);
+      await flushed();
       await b.callTool('layout_nodes', { nodeIds: ['a', 'b'], fitView: false });
       expect(seen[0].nodes).toEqual(['a', 'b']);
       expect(seen[0].edges).toEqual([{ source: 'a', target: 'b' }]);
@@ -1150,6 +1195,7 @@ describe('AngflowAgentBridge', () => {
       const flow = nf();
       b.register('main', flow);
       flow.setNodes([makeNode('a')]);
+      await flushed();
       await expect(
         b.callTool('layout_nodes', { nodeIds: ['a', 'ghost'] }),
       ).rejects.toMatchObject({ code: -32602 });
@@ -1169,6 +1215,7 @@ describe('AngflowAgentBridge', () => {
       const flow = nf();
       b.register('main', flow);
       flow.setNodes([makeNode('a')]);
+      await flushed();
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const result = (await b.callTool('layout_nodes', { fitView: false })) as {
         positions: Record<string, unknown>;
@@ -1186,6 +1233,7 @@ describe('AngflowAgentBridge', () => {
       const flow = nf();
       b.register('main', flow);
       flow.setNodes([makeNode('a', { position: { x: 5, y: 5 } })]);
+      await flushed();
       await expect(b.callTool('layout_nodes', {})).rejects.toMatchObject({ code: -32603 });
       expect(flow.getNode('a')?.position).toEqual({ x: 5, y: 5 });
       const status = (await b.callTool('history_status')) as { pastDepth: number };
@@ -1198,6 +1246,7 @@ describe('AngflowAgentBridge', () => {
       const flow = nf();
       b.register('main', flow);
       flow.setNodes([makeNode('a', { position: { x: 5, y: 5 } })]);
+      await flushed();
       await expect(b.callTool('layout_nodes', { fitView: false })).rejects.toMatchObject({ code: -32603 });
       expect(flow.getNode('a')?.position).toEqual({ x: 5, y: 5 });
     });
@@ -1207,6 +1256,7 @@ describe('AngflowAgentBridge', () => {
       const flow = nf();
       b.register('main', flow);
       flow.setNodes([makeNode('a', { position: { x: 5, y: 5 } }), makeNode('b', { position: { x: 6, y: 6 } })]);
+      await flushed();
       await b.callTool('layout_nodes', { fitView: false });
       const status = (await b.callTool('history_status')) as { pastDepth: number };
       expect(status.pastDepth).toBe(1);
@@ -1231,6 +1281,7 @@ describe('AngflowAgentBridge', () => {
       const flow = nf();
       b.register('main', flow);
       flow.setNodes([makeNode('a')]);
+      await flushed();
       await b.callTool('layout_nodes', { fitView: false });
       expect(flow.getNode('a')?.position).toEqual({ x: 42, y: 7 });
     });
@@ -1241,6 +1292,7 @@ describe('AngflowAgentBridge', () => {
       const slowLayout: AgentLayoutFn = async (nodes) => {
         // Simulate a human deleting node "b" while layout computes.
         flowRef.setNodes(flowRef.getNodes().filter((n) => n.id !== 'b'));
+        await flushed();
         return Object.fromEntries(nodes.map((n) => [n.id, { x: 10, y: 10 }]));
       };
       const { bridge: b, newFlow: nf } = setupWithLayout(slowLayout);
@@ -1248,6 +1300,7 @@ describe('AngflowAgentBridge', () => {
       flowRef = flow;
       b.register('main', flow);
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       const result = (await b.callTool('layout_nodes', { fitView: false })) as {
         positions: Record<string, unknown>;
       };
@@ -1264,6 +1317,7 @@ describe('AngflowAgentBridge', () => {
       let flowRef: NgFlowService;
       const slowLayout: AgentLayoutFn = async (nodes) => {
         flowRef.setNodes([]);
+        await flushed();
         return Object.fromEntries(nodes.map((n) => [n.id, { x: 10, y: 10 }]));
       };
       const { bridge: b, newFlow: nf } = setupWithLayout(slowLayout);
@@ -1271,6 +1325,7 @@ describe('AngflowAgentBridge', () => {
       flowRef = flow;
       b.register('main', flow);
       flow.setNodes([makeNode('a')]);
+      await flushed();
       const result = (await b.callTool('layout_nodes', { fitView: false })) as {
         positions: Record<string, unknown>;
       };
@@ -1285,6 +1340,7 @@ describe('AngflowAgentBridge', () => {
       const flow = nf();
       b.register('main', flow);
       flow.setNodes([makeNode('a')]);
+      await flushed();
       await expect(b.callTool('layout_nodes', { fitView: false })).rejects.toMatchObject({ code: -32603 });
     });
 
@@ -1302,6 +1358,7 @@ describe('AngflowAgentBridge', () => {
         makeNode('c', { parentId: 'g' }),
         makeNode('x'),
       ]);
+      await flushed();
       await b.callTool('layout_nodes', { fitView: false });
       expect(seen[0]).toEqual([
         { id: 'g', parentId: undefined },
@@ -1324,6 +1381,7 @@ describe('AngflowAgentBridge', () => {
         makeNode('c', { parentId: 'g' }),
         makeNode('x'),
       ]);
+      await flushed();
       await b.callTool('layout_nodes', { nodeIds: ['c', 'x'], fitView: false });
       expect(seen[0]).toEqual([
         { id: 'c', parentId: undefined },
@@ -1340,6 +1398,7 @@ describe('AngflowAgentBridge', () => {
         makeNode('g', { position: { x: 0, y: 0 } }),
         makeNode('c', { parentId: 'g', position: { x: 10, y: 10 } }),
       ]);
+      await flushed();
       await b.callTool('layout_nodes', { fitView: false });
       expect(flow.getNode('g')?.position).toEqual({ x: 100, y: 100 });
       // c is absolute {130,140}; relative to g's new absolute {100,100} → {30,40}.
@@ -1351,6 +1410,7 @@ describe('AngflowAgentBridge', () => {
       const flow = nf();
       b.register('main', flow);
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       const res = (await b.callTool('layout_nodes', {})) as {
         positions: Record<string, { x: number; y: number }>;
         fit: { zoom: number; clamped: boolean } | null;
@@ -1365,6 +1425,7 @@ describe('AngflowAgentBridge', () => {
       const flow = nf();
       b.register('main', flow);
       flow.setNodes([makeNode('a')]);
+      await flushed();
       const res = (await b.callTool('layout_nodes', { fitView: false })) as { fit: unknown };
       expect(res.fit).toBeNull();
     });
@@ -1374,6 +1435,7 @@ describe('AngflowAgentBridge', () => {
       const flow = nf();
       b.register('main', flow);
       flow.setNodes([makeNode('a')]);
+      await flushed();
       const spy = vi.spyOn(flow, 'fitView');
       await b.callTool('layout_nodes', { minZoom: 0.25 });
       expect(spy).toHaveBeenCalledWith(expect.objectContaining({ minZoom: 0.25 }));
@@ -1412,6 +1474,7 @@ describe('AngflowAgentBridge', () => {
     async function setupDraggingFlow(): Promise<NgFlowService> {
       const flow = newFlow();
       flow.setNodes([makeNode('a')]);
+      await flushed();
       bridge.register('f', flow);
       await flushEffects();          // initial flow.state emission
       vi.advanceTimersByTime(200);   // move past the throttle window
@@ -1466,8 +1529,10 @@ describe('AngflowAgentBridge', () => {
       transport.events.length = 0;
 
       flow.setNodes([makeNode('a')]);
+      await flushed();
       await flushEffects();
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       await flushEffects();
       expect(stateEvents().length).toBe(2);
     });
@@ -1475,6 +1540,7 @@ describe('AngflowAgentBridge', () => {
     it('a pending trailing emit is dropped on unregister', async () => {
       const flow = newFlow();
       flow.setNodes([makeNode('a')]);
+      await flushed();
       const unreg = bridge.register('f', flow);
       await flushEffects();
       vi.advanceTimersByTime(200);
@@ -1586,6 +1652,7 @@ describe('AngflowAgentBridge', () => {
 
     it('selection ops do NOT capture history', async () => {
       flow.setNodes([makeNode('a')]);
+      await flushed();
       // Initial selection is empty; capture stack should be empty.
       let status = (await transport.call('history_status')) as { result: { pastDepth: number } };
       expect(status.result.pastDepth).toBe(0);
@@ -1614,6 +1681,7 @@ describe('AngflowAgentBridge', () => {
 
     it('apply_changes with only selection ops does NOT capture history', async () => {
       flow.setNodes([makeNode('a')]);
+      await flushed();
       await transport.call('apply_changes', {
         ops: [{ op: 'select_nodes', nodeIds: ['a'] }],
       });
@@ -1623,6 +1691,7 @@ describe('AngflowAgentBridge', () => {
 
     it('rolled-back apply_changes does NOT capture history', async () => {
       flow.setNodes([makeNode('a')]);
+      await flushed();
       await transport.call('apply_changes', {
         ops: [{ op: 'update_node', id: 'nope', patch: { data: {} } }],
       });
@@ -1679,6 +1748,7 @@ describe('AngflowAgentBridge', () => {
         providers: [FlowStore, NgFlowService],
         parent: TestBed.inject(Injector),
       });
+      seedUncontrolled(child.get(FlowStore));
       const f = child.get(NgFlowService);
       b.register('f', f);
 
@@ -1748,6 +1818,7 @@ describe('onError hook', () => {
       providers: [FlowStore, NgFlowService],
       parent: TestBed.inject(Injector),
     });
+    seedUncontrolled(child.get(FlowStore));
     const flow = child.get(NgFlowService);
     bridge.register('f', flow);
 
@@ -1807,6 +1878,7 @@ describe('history disabled (history: false)', () => {
       providers: [FlowStore, NgFlowService],
       parent: TestBed.inject(Injector),
     });
+    seedUncontrolled(child.get(FlowStore));
     flow = child.get(NgFlowService);
     bridge2.register('f', flow);
   });
@@ -1853,6 +1925,7 @@ describe('WindowTransport', () => {
     const unsub = api.subscribe((e) => received.push(e));
 
     flow.setNodes([makeNode('a')]);
+    await flushed();
     TestBed.tick();
     await new Promise<void>((r) => queueMicrotask(r));
 
@@ -1988,6 +2061,7 @@ describe('AngflowAgentBridge — style/className validation', () => {
       expect('error' in node && node.error.code).toBe(-32602);
 
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       const edge = await transport.call('add_edge', {
         edge: { id: 'e1', source: 'a', target: 'b', className: 42 },
       });
@@ -2219,6 +2293,7 @@ describe('AngflowAgentBridge — bulk payload caps', () => {
         const flow = newFlow();
         bridge.register('main', flow);
         flow.setNodes([makeNode('a', { width: 100, height: 50 })]);
+        await flushed();
         const spy = vi.spyOn(flow, tool === 'fit_view' ? 'fitView' : 'fitBounds').mockResolvedValue(true);
         const params = tool === 'fit_view' ? { padding } : { bounds: { x: 0, y: 0, width: 100, height: 100 }, padding };
         const promise = bridge.callTool(tool, params);
@@ -2262,6 +2337,7 @@ describe('AngflowAgentBridge — bulk payload caps', () => {
         makeNode('a', { width: 100, height: 50 }),
         makeNode('b', { position: { x: 300, y: 0 }, width: 100, height: 50 }),
       ]);
+      await flushed();
       stubPanZoom(flow, vi.fn().mockResolvedValue(false));
       const res = (await bridge.callTool('fit_view', { duration: 500 })) as { zoom: number; clamped: boolean; ended: boolean };
       expect(res.ended).toBe(false);
@@ -2272,6 +2348,7 @@ describe('AngflowAgentBridge — bulk payload caps', () => {
       const flow = newFlow();
       bridge.register('main', flow);
       flow.setNodes([makeNode('a', { width: 100, height: 50 }), makeNode('b', { position: { x: 100000, y: 0 }, width: 100, height: 50 })]);
+      await flushed();
       stubPanZoom(flow, vi.fn().mockResolvedValue(false));
       const res = (await bridge.callTool('fit_view', { duration: 500, minZoom: 0.5 })) as { zoom: number; clamped: boolean; ended: boolean };
       expect(res.ended).toBe(false);
@@ -2284,12 +2361,14 @@ describe('AngflowAgentBridge — bulk payload caps', () => {
       const flow = newFlow();
       bridge.register('main', flow);
       flow.setNodes([makeNode('a', { width: 100, height: 50 })]);
+      await flushed();
       let finish!: (ended: boolean) => void;
       stubPanZoom(flow, () => new Promise<boolean>((r) => (finish = r)));
       const expected = flow.measureFitView({})!.zoom;
       const call = bridge.callTool('fit_view', { duration: 500 });
       await Promise.resolve();
       flow.setNodes([makeNode('a', { width: 100, height: 50 }), makeNode('far', { position: { x: 50000, y: 0 }, width: 100, height: 50 })]);
+      await flushed();
       finish(true);
       expect(await call).toEqual({ zoom: expected, clamped: false, ended: true });
     });
@@ -2318,6 +2397,7 @@ describe('AngflowAgentBridge — bulk payload caps', () => {
       const flow = newFlow();
       bridge.register('main', flow);
       flow.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       const res = (await bridge.callTool('fit_view', {})) as { zoom: number; clamped: boolean };
       expect(res).toHaveProperty('zoom');
       expect(res).toHaveProperty('clamped');
@@ -2340,6 +2420,7 @@ describe('AngflowAgentBridge — bulk payload caps', () => {
       const flow = newFlow();
       bridge.register('main', flow);
       flow.setNodes([makeNode('a')]);
+      await flushed();
       const spy = vi.spyOn(flow, 'fitView');
       await bridge.callTool('fit_view', { minZoom: 0.3 });
       expect(spy).toHaveBeenCalledWith(expect.objectContaining({ minZoom: 0.3 }));
@@ -2383,10 +2464,12 @@ describe('summarized / scoped reads', () => {
     const flow = newFlow();
     bridge.register('main', flow);
     flow.setNodes([makeNode('g', { type: 'group' }), makeNode('a', { parentId: 'g' })]);
+    await flushed();
     let res = (await bridge.callTool('get_state', {})) as { collapsedHiddenIds: string[] };
     expect(res.collapsedHiddenIds).toEqual([]);
 
     flow.setNodes([makeNode('g', { type: 'group', collapsed: true }), makeNode('a', { parentId: 'g' })]);
+    await flushed();
     res = (await bridge.callTool('get_state', {})) as { collapsedHiddenIds: string[] };
     expect(res.collapsedHiddenIds).toEqual(['a']);
   });
@@ -2401,10 +2484,12 @@ describe('summarized / scoped reads', () => {
       makeNode('b', { parentId: 'g' }),
       makeNode('c'),
     ]);
+    await flushed();
     flow.setEdges([
       { id: 'ab', source: 'a', target: 'b' } as Edge,
       { id: 'bc', source: 'b', target: 'c' } as Edge,
     ]);
+    await flushed();
     const res = (await bridge.callTool('get_state', { groupId: 'g' })) as {
       nodes: { id: string }[];
       edges: { id: string }[];
@@ -2423,6 +2508,7 @@ describe('summarized / scoped reads', () => {
       makeNode('leaf', { parentId: 'sub' }),
       makeNode('outside'),
     ]);
+    await flushed();
     const res = (await bridge.callTool('get_state', { groupId: 'g' })) as { nodes: { id: string }[] };
     expect(res.nodes.map((n) => n.id).sort()).toEqual(['leaf', 'sub']);
   });
@@ -2450,10 +2536,12 @@ describe('summarized / scoped reads', () => {
       makeNode('near2', { position: { x: 20, y: 20 }, width: 100, height: 100 }),
       makeNode('far', { position: { x: 10000, y: 10000 }, width: 100, height: 100 }),
     ]);
+    await flushed();
     flow.setEdges([
       { id: 'nn', source: 'near', target: 'near2' } as Edge, // both in scope — kept
       { id: 'nf', source: 'near', target: 'far' } as Edge, // crosses out — dropped
     ]);
+    await flushed();
     const res = (await bridge.callTool('get_state', {
       bounds: { x: -10, y: -10, width: 50, height: 50 },
     })) as { nodes: { id: string }[]; edges: { id: string }[] };
@@ -2470,7 +2558,9 @@ describe('summarized / scoped reads', () => {
       makeNode('a', { parentId: 'g', data: { label: 'Alpha' }, width: 50, height: 50 }),
       makeNode('b', { type: 'idea', data: { name: 'Bee' }, width: 50, height: 50 }),
     ]);
+    await flushed();
     flow.setEdges([{ id: 'ab', source: 'a', target: 'b' } as Edge]);
+    await flushed();
     const res = (await bridge.callTool('get_summary', {})) as {
       counts: { nodes: number; edges: number; groups: number };
       groups: { id: string; label: string; collapsed: boolean; memberCount: number }[];
@@ -2496,6 +2586,7 @@ describe('summarized / scoped reads', () => {
       makeNode('sub', { type: 'group', parentId: 'g' }),
       makeNode('leaf', { parentId: 'sub' }),
     ]);
+    await flushed();
     const res = (await bridge.callTool('get_summary', {})) as {
       groups: { id: string; memberCount: number }[];
     };
@@ -2516,6 +2607,7 @@ describe('summarized / scoped reads', () => {
     const flow = newFlow();
     bridge.register('main', flow);
     flow.setNodes([makeNode('a')]);
+    await flushed();
     await bridge.callTool('get_summary', {});
     const status = (await bridge.callTool('history_status', {})) as { pastDepth: number };
     expect(status.pastDepth).toBe(0);
@@ -2553,6 +2645,7 @@ describe('group lifecycle + minted ids', () => {
       makeNode('a', { position: { x: 100, y: 100 }, width: 50, height: 50 }),
       makeNode('b', { position: { x: 300, y: 200 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const res = (await bridge.callTool('group_nodes', { nodeIds: ['a', 'b'], label: 'G' })) as { groupId: string };
     expect(typeof res.groupId).toBe('string');
     expect(flow.getNode(res.groupId)?.type).toBe('group');
@@ -2565,6 +2658,7 @@ describe('group lifecycle + minted ids', () => {
     const flow = newFlow();
     bridge.register('main', flow);
     flow.setNodes([makeNode('a')]);
+    await flushed();
     await expect(bridge.callTool('group_nodes', { nodeIds: [] })).rejects.toMatchObject({ code: -32602 });
     await expect(bridge.callTool('group_nodes', { nodeIds: ['ghost'] })).rejects.toMatchObject({ code: -32602 });
   });
@@ -2577,6 +2671,7 @@ describe('group lifecycle + minted ids', () => {
       makeNode('g', { type: 'group', position: { x: 0, y: 0 }, width: 400, height: 400 }),
       makeNode('a', { position: { x: 100, y: 100 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const before = { ...flow.getInternalNode('a')!.internals.positionAbsolute };
     const res = (await bridge.callTool('set_node_group', { nodeId: 'a', groupId: 'g' })) as { nodeId: string; groupId: string | null };
     expect(res).toEqual({ nodeId: 'a', groupId: 'g' });
@@ -2595,6 +2690,7 @@ describe('group lifecycle + minted ids', () => {
       makeNode('g', { type: 'group', position: { x: 0, y: 0 }, width: 400, height: 400 }),
       makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const before = { ...flow.getInternalNode('a')!.internals.positionAbsolute };
     await bridge.callTool('set_node_group', { nodeId: 'a', groupId: null });
     expect(flow.getNode('a')?.parentId).toBeUndefined();
@@ -2606,6 +2702,7 @@ describe('group lifecycle + minted ids', () => {
     const flow = newFlow();
     bridge.register('main', flow);
     flow.setNodes([makeNode('g', { type: 'group' }), makeNode('a', { parentId: 'g' })]);
+    await flushed();
     const res = (await bridge.callTool('set_group_collapsed', { groupId: 'g', collapsed: true })) as { groupId: string; collapsed: boolean };
     expect(res).toEqual({ groupId: 'g', collapsed: true });
     const state = (await bridge.callTool('get_state', {})) as { collapsedHiddenIds: string[] };
@@ -2620,6 +2717,7 @@ describe('group lifecycle + minted ids', () => {
       makeNode('g', { type: 'group', position: { x: 0, y: 0 }, width: 400, height: 400 }),
       makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const res = (await bridge.callTool('dissolve_group', { groupId: 'g' })) as { dissolvedGroupId: string; memberIds: string[] };
     expect(res).toEqual({ dissolvedGroupId: 'g', memberIds: ['a'] });
     expect(flow.getNode('g')).toBeUndefined();
@@ -2638,6 +2736,7 @@ describe('group lifecycle + minted ids', () => {
     const flow = newFlow();
     bridge.register('main', flow);
     flow.setNodes([makeNode('g', { type: 'group', position: { x: 10, y: 20 }, width: 200, height: 100 })]);
+    await flushed();
     const box = (await bridge.callTool('get_group_bounds', { groupId: 'g' })) as { x: number; y: number; width: number; height: number };
     expect(box).toEqual({ x: 10, y: 20, width: 200, height: 100 });
     expect(await bridge.callTool('get_group_bounds', { groupId: 'nope' })).toBeNull();
@@ -2655,6 +2754,7 @@ describe('provenance: canMutate guard', () => {
     const bridge = TestBed.inject(AngflowAgentBridge);
     const newFlow = () => {
       const child = Injector.create({ providers: [FlowStore, NgFlowService], parent: TestBed.inject(Injector) });
+      seedUncontrolled(child.get(FlowStore));
       return child.get(NgFlowService);
     };
     return { bridge, newFlow };
@@ -2712,6 +2812,7 @@ describe('provenance: op-log + onOp + flow.history source', () => {
     const bridge = TestBed.inject(AngflowAgentBridge);
     const newFlow = () => {
       const child = Injector.create({ providers: [FlowStore, NgFlowService], parent: TestBed.inject(Injector) });
+      seedUncontrolled(child.get(FlowStore));
       return child.get(NgFlowService);
     };
     return { bridge, newFlow };
@@ -2736,6 +2837,7 @@ describe('provenance: op-log + onOp + flow.history source', () => {
     bridge.register('main', flow);
     await bridge.callTool('add_nodes', { nodes: [{ id: 'a', position: { x: 1, y: 2 }, data: {} }] });
     await flow.setNodePositions({ a: { x: 50, y: 60 } }, { animate: false });
+    await flushed();
     expect(flow.getNode('a')?.position).toEqual({ x: 50, y: 60 });
     expect(ops[0].params.nodes[0].position).toEqual({ x: 1, y: 2 });
   });
@@ -2765,6 +2867,7 @@ describe('provenance: op-log + onOp + flow.history source', () => {
     });
     const bridge = TestBed.inject(AngflowAgentBridge);
     const child = Injector.create({ providers: [FlowStore, NgFlowService], parent: TestBed.inject(Injector) });
+    seedUncontrolled(child.get(FlowStore));
     bridge.register('main', child.get(NgFlowService));
     await bridge.callTool('add_node', { node: { id: 'a', position: { x: 0, y: 0 }, data: {} } }, { source: 'user' });
     const hist = events.find((e) => e.event === 'flow.history');
@@ -2820,34 +2923,36 @@ describe('provenance: op-log + onOp + flow.history source', () => {
 });
 
 describe('connection tools (#6114)', () => {
-  function bridgeWithEdges() {
+  async function bridgeWithEdges() {
     const { bridge, newFlow } = setup();
     const flow = newFlow();
     bridge.register('main', flow);
     flow.setNodes([makeNode('a'), makeNode('b'), makeNode('c')]);
+    await flushed();
     flow.setEdges([
       { id: 'e1', source: 'a', target: 'b', sourceHandle: 'h1' } as Edge,
       { id: 'e2', source: 'c', target: 'a' } as Edge,
     ]);
+    await flushed();
     return bridge;
   }
   const ids = (r: unknown) => (r as { edgeId: string }[]).map((c) => c.edgeId).sort();
 
   it('get_node_connections returns NodeConnections, filtered by type and handleId', async () => {
-    const bridge = bridgeWithEdges();
+    const bridge = await bridgeWithEdges();
     expect(ids(await bridge.callTool('get_node_connections', { nodeId: 'a' }))).toEqual(['e1', 'e2']);
     expect(ids(await bridge.callTool('get_node_connections', { nodeId: 'a', type: 'target' }))).toEqual(['e2']);
     expect(ids(await bridge.callTool('get_node_connections', { nodeId: 'a', type: 'source', handleId: 'h1' }))).toEqual(['e1']);
   });
 
   it('get_node_connections rejects a handleId without a type, and an invalid type, with -32602', async () => {
-    const bridge = bridgeWithEdges();
+    const bridge = await bridgeWithEdges();
     await expect(bridge.callTool('get_node_connections', { nodeId: 'a', handleId: 'h1' })).rejects.toMatchObject({ code: -32602 });
     await expect(bridge.callTool('get_node_connections', { nodeId: 'a', type: 'both' })).rejects.toMatchObject({ code: -32602 });
   });
 
   it('get_handle_connections no longer exists (-32601)', async () => {
-    const bridge = bridgeWithEdges();
+    const bridge = await bridgeWithEdges();
     await expect(bridge.callTool('get_handle_connections', { nodeId: 'a', type: 'source' })).rejects.toMatchObject({ code: -32601 });
   });
 });

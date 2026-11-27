@@ -8,6 +8,7 @@ import { provideAgentBridge } from '../provide-agent-bridge';
 import { provideAgentChat } from './provide-agent-chat';
 import { AgentChatService } from './agent-chat.service';
 import type { AgentChatRequest, AgentChatResponse, CompleteFn } from './types';
+import { seedUncontrolled } from '../../testing/flow-test-helpers';
 
 /** Scripted CompleteFn: pops canned responses, records every request. */
 function makeFakeComplete(responses: AgentChatResponse[]): {
@@ -44,6 +45,7 @@ function setup(responses: AgentChatResponse[], overrides: Partial<import('./type
     providers: [FlowStore, NgFlowService],
     parent: TestBed.inject(Injector),
   });
+  seedUncontrolled(child.get(FlowStore));
   const flow = child.get(NgFlowService);
   bridge.register('main', flow);
   const chat = TestBed.inject(AgentChatService);

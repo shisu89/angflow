@@ -6,6 +6,7 @@ import { NgFlowService } from './ng-flow.service';
 import { layoutNodes } from '../layout/layout-nodes';
 import type { Node, Edge } from '../types';
 import type { NodeChangeset, EdgeChangeset } from '@angflow/system';
+import { seedUncontrolled, flushed } from '../testing/flow-test-helpers';
 
 function makeNode(id: string, overrides: Partial<Node> = {}): Node {
   return { id, position: { x: 0, y: 0 }, data: {}, type: 'default', ...overrides };
@@ -26,14 +27,16 @@ describe('NgFlowService', () => {
     });
 
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     service = TestBed.inject(NgFlowService);
   });
 
   // ── getEdge uses edgeLookup (O(1)) not edges().find() (O(n)) ─────────
 
   describe('getEdge uses edgeLookup', () => {
-    it('returns edge from edgeLookup, not from iterating edges array', () => {
+    it('returns edge from edgeLookup, not from iterating edges array', async () => {
       service.setEdges([makeEdge('e1', '1', '2'), makeEdge('e2', '2', '3')]);
+      await flushed();
 
       // Verify it works
       expect(service.getEdge('e1')?.source).toBe('1');
@@ -41,9 +44,11 @@ describe('NgFlowService', () => {
       expect(service.getEdge('missing')).toBeUndefined();
     });
 
-    it('reflects updates after setEdges replaces data', () => {
+    it('reflects updates after setEdges replaces data', async () => {
       service.setEdges([makeEdge('e1', '1', '2')]);
+      await flushed();
       service.setEdges([makeEdge('e1', 'x', 'y')]);
+      await flushed();
       // edgeLookup should point to the new edge data
       expect(service.getEdge('e1')?.source).toBe('x');
     });
@@ -53,8 +58,8 @@ describe('NgFlowService', () => {
 
   describe('deleteElements cascading', () => {
     beforeEach(() => {
-      service.setNodes([makeNode('a'), makeNode('b'), makeNode('c')]);
-      service.setEdges([
+      seedUncontrolled(store, [makeNode('a'), makeNode('b'), makeNode('c')]);
+      seedUncontrolled(store, undefined, [
         makeEdge('ab', 'a', 'b'),
         makeEdge('bc', 'b', 'c'),
         makeEdge('ac', 'a', 'c'),
@@ -63,6 +68,7 @@ describe('NgFlowService', () => {
 
     it('deleting a node also deletes all edges connected to it', async () => {
       const result = await service.deleteElements({ nodes: [{ id: 'b' } as Node] });
+      await flushed();
 
       expect(result.deletedNodes.map(n => n.id)).toEqual(['b']);
       // Edges ab (source=b target side) and bc (source=b) should both be deleted
@@ -76,6 +82,7 @@ describe('NgFlowService', () => {
       const result = await service.deleteElements({
         nodes: [{ id: 'a' } as Node, { id: 'c' } as Node],
       });
+      await flushed();
 
       expect(result.deletedNodes).toHaveLength(2);
       // All 3 edges connect to a or c, so all should be deleted
@@ -85,6 +92,7 @@ describe('NgFlowService', () => {
 
     it('deleting an edge alone does not affect nodes', async () => {
       const result = await service.deleteElements({ edges: [{ id: 'ab' } as Edge] });
+      await flushed();
       expect(result.deletedEdges).toHaveLength(1);
       expect(store.nodes()).toHaveLength(3);
       expect(store.edges()).toHaveLength(2);
@@ -99,6 +107,7 @@ describe('NgFlowService', () => {
       store.onDelete = onDelete;
 
       await service.deleteElements({ nodes: [{ id: 'b' } as Node] });
+      await flushed();
 
       expect(onNodesDelete).toHaveBeenCalledTimes(1);
       expect(onNodesDelete.mock.calls[0][0].map((n: Node) => n.id)).toEqual(['b']);
@@ -111,6 +120,7 @@ describe('NgFlowService', () => {
       store.onBeforeDelete = async () => false;
 
       const result = await service.deleteElements({ nodes: [{ id: 'a' } as Node] });
+      await flushed();
 
       expect(result.deletedNodes).toEqual([]);
       expect(result.deletedEdges).toEqual([]);
@@ -123,6 +133,7 @@ describe('NgFlowService', () => {
       store.onBeforeDelete = spy;
 
       await service.deleteElements({ nodes: [{ id: 'b' } as Node] });
+      await flushed();
 
       expect(spy).toHaveBeenCalledOnce();
       const { nodes, edges } = spy.mock.calls[0][0];
@@ -137,6 +148,7 @@ describe('NgFlowService', () => {
       store.onEdgesChange = (c) => edgeChanges.push(...c.toArray());
 
       await service.deleteElements({ nodes: [{ id: 'b' } as Node] });
+      await flushed();
 
       expect(nodeChanges).toEqual([{ id: 'b', type: 'remove' }]);
       expect(edgeChanges).toEqual(
@@ -159,6 +171,7 @@ describe('NgFlowService', () => {
       );
 
       await service.deleteElements({ nodes: [{ id: 'b' } as Node] });
+      await flushed();
 
       // Middleware blocked the remove changes, so nodes and edges are unchanged
       expect(store.nodes().map((n) => n.id).sort()).toEqual(['a', 'b', 'c']);
@@ -171,8 +184,11 @@ describe('NgFlowService', () => {
       service.setNodes([
         makeNode('gc', { parentId: 'c' }), makeNode('c', { parentId: 'p' }), makeNode('p'), makeNode('other'),
       ]);
+      await flushed();
       service.setEdges([makeEdge('c-other', 'c', 'other')]);
+      await flushed();
       const res = await service.deleteElements({ nodes: [{ id: 'p' }] });
+      await flushed();
       expect(res.deletedNodes.map((n) => n.id)).toEqual(['gc', 'c', 'p']);
       expect(res.deletedEdges.map((e) => e.id)).toEqual(['c-other']);
       expect(store.nodes().map((n) => n.id)).toEqual(['other']);
@@ -180,8 +196,11 @@ describe('NgFlowService', () => {
 
     it('respects deletable: false on nodes and edges', async () => {
       service.setNodes([makeNode('a', { deletable: false }), makeNode('b'), makeNode('c')]);
+      await flushed();
       service.setEdges([makeEdge('bc', 'b', 'c', { deletable: false }), makeEdge('ac', 'a', 'c')]);
+      await flushed();
       const res = await service.deleteElements({ nodes: [{ id: 'a' }, { id: 'b' }], edges: [{ id: 'bc' }] });
+      await flushed();
       expect(res.deletedNodes.map((n) => n.id)).toEqual(['b']);
       expect(res.deletedEdges).toEqual([]); // bc is locked; ac belongs to the locked node a
       expect(store.edges().map((e) => e.id).sort()).toEqual(['ac', 'bc']); // bc survives with a dangling source
@@ -191,7 +210,9 @@ describe('NgFlowService', () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       onTestFinished(() => warn.mockRestore());
       service.setNodes([makeNode('p'), makeNode('locked', { parentId: 'p', deletable: false }), makeNode('gc', { parentId: 'locked' })]);
+      await flushed();
       const res = await service.deleteElements({ nodes: [{ id: 'p' }] });
+      await flushed();
       expect(res.deletedNodes.map((n) => n.id)).toEqual(['p']);
       expect(store.nodes().map((n) => n.id)).toEqual(['locked', 'gc']);
       expect(service.getNode('locked')?.parentId).toBe('p');
@@ -200,6 +221,7 @@ describe('NgFlowService', () => {
 
     it('onBeforeDelete: sync false vetoes, true deletes the matched set', async () => {
       service.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       store.onBeforeDelete = () => false;
       expect(await service.deleteElements({ nodes: [{ id: 'a' }] })).toEqual({ deletedNodes: [], deletedEdges: [] });
       store.onBeforeDelete = () => true;
@@ -208,17 +230,22 @@ describe('NgFlowService', () => {
 
     it('onBeforeDelete may narrow the set ({ nodes, edges }, sync or async), used verbatim', async () => {
       service.setNodes([makeNode('a'), makeNode('b'), makeNode('c')]);
+      await flushed();
       service.setEdges([makeEdge('ab', 'a', 'b'), makeEdge('bc', 'b', 'c')]);
+      await flushed();
       store.onBeforeDelete = async ({ edges }) => ({ nodes: [], edges: edges.filter((e) => e.id === 'ab') });
       const res = await service.deleteElements({ edges: [{ id: 'ab' }, { id: 'bc' }] });
+      await flushed();
       expect(res.deletedEdges.map((e) => e.id)).toEqual(['ab']);
       expect(store.edges().map((e) => e.id)).toEqual(['bc']);
     });
 
     it('onBeforeDelete may narrow synchronously', async () => {
       service.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       store.onBeforeDelete = ({ nodes }) => ({ nodes: nodes.filter((n) => n.id === 'a'), edges: [] });
       const res = await service.deleteElements({ nodes: [{ id: 'a' }, { id: 'b' }] });
+      await flushed();
       expect(res.deletedNodes.map((n) => n.id)).toEqual(['a']);
       expect(store.nodes().map((n) => n.id)).toEqual(['b']);
     });
@@ -228,7 +255,9 @@ describe('NgFlowService', () => {
       ['rejects', () => Promise.reject(new Error('boom'))],
     ])('a hook that %s rejects deleteElements with no changes and no callbacks', async (_n, hook) => {
       service.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       service.setEdges([makeEdge('ab', 'a', 'b')]);
+      await flushed();
       const cb = vi.fn();
       store.onNodesDelete = store.onEdgesDelete = store.onDelete = store.onNodesChange = store.onEdgesChange = cb;
       store.onBeforeDelete = hook as never;
@@ -240,7 +269,9 @@ describe('NgFlowService', () => {
 
     it('fires each on*Delete once, before its changes, in upstream order', async () => {
       service.setNodes([makeNode('a'), makeNode('b'), makeNode('c')]);
+      await flushed();
       service.setEdges([makeEdge('ab', 'a', 'b'), makeEdge('bc', 'b', 'c'), makeEdge('ac', 'a', 'c')]);
+      await flushed();
       const order: string[] = [];
       store.onEdgesDelete = () => order.push(`edgesDelete:${store.edges().length}`);
       store.onEdgesChange = () => order.push('edgesChange');
@@ -248,11 +279,13 @@ describe('NgFlowService', () => {
       store.onNodesChange = () => order.push('nodesChange');
       store.onDelete = ({ nodes, edges }) => order.push(`delete:${nodes.length}/${edges.length}`);
       await service.deleteElements({ nodes: [{ id: 'b' }] });
+      await flushed();
       expect(order).toEqual(['edgesDelete:3', 'edgesChange', 'nodesDelete:3', 'nodesChange', 'delete:1/2']);
     });
 
     it('empty input or nothing matching: no hook, no callbacks, no changes', async () => {
       service.setNodes([makeNode('a', { deletable: false })]);
+      await flushed();
       const hook = vi.fn().mockResolvedValue(true);
       const cb = vi.fn();
       store.onBeforeDelete = hook;
@@ -286,11 +319,13 @@ describe('NgFlowService', () => {
   // ── updateNode / updateNodeData: mutation correctness ─────────────────
 
   describe('updateNode mutation correctness', () => {
-    it('updateNode does not mutate the original node in the array', () => {
+    it('updateNode does not mutate the original node in the array', async () => {
       service.setNodes([makeNode('1', { data: { label: 'old' } })]);
+      await flushed();
       const nodesBefore = store.nodes();
 
       service.updateNode('1', { data: { label: 'new' } });
+      await flushed();
 
       const nodesAfter = store.nodes();
       // Should be a new array (immutable update)
@@ -298,30 +333,36 @@ describe('NgFlowService', () => {
       expect(nodesAfter[0].data).toEqual({ label: 'new' });
     });
 
-    it('updateNode with function-updater has access to current state', () => {
+    it('updateNode with function-updater has access to current state', async () => {
       service.setNodes([makeNode('1', { data: { items: ['a', 'b'] } })]);
+      await flushed();
 
       service.updateNode('1', (node) => ({
         data: { items: [...(node.data as any).items, 'c'] },
       }));
+      await flushed();
 
       expect(store.nodes()[0].data).toEqual({ items: ['a', 'b', 'c'] });
     });
 
-    it('updateNodeData merges shallowly, not deep', () => {
+    it('updateNodeData merges shallowly, not deep', async () => {
       service.setNodes([makeNode('1', { data: { nested: { a: 1 }, other: 'keep' } })]);
+      await flushed();
 
       service.updateNodeData('1', { nested: { b: 2 } });
+      await flushed();
 
       // nested is replaced, not deep-merged; other is preserved
       expect(store.nodes()[0].data).toEqual({ nested: { b: 2 }, other: 'keep' });
     });
 
-    it('updateNode on nonexistent ID is a no-op', () => {
+    it('updateNode on nonexistent ID is a no-op', async () => {
       service.setNodes([makeNode('1')]);
+      await flushed();
       const _before = store.nodes();
 
       service.updateNode('nonexistent', { data: { x: 1 } });
+      await flushed();
 
       // Nodes array replaced (map always creates new array) but content unchanged
       expect(store.nodes()).toHaveLength(1);
@@ -336,46 +377,52 @@ describe('NgFlowService', () => {
     let edgeChanges: unknown[][];
 
     beforeEach(() => {
-      service.setNodes([makeNode('1', { data: { label: 'old', keep: true } })]);
-      service.setEdges([makeEdge('e1', '1', '2', { data: { a: 1 } })]);
+      seedUncontrolled(store, [makeNode('1', { data: { label: 'old', keep: true } })]);
+      seedUncontrolled(store, undefined, [makeEdge('e1', '1', '2', { data: { a: 1 } })]);
       nodeChanges = [];
       edgeChanges = [];
       store.onNodesChange = (c) => nodeChanges.push(c.toArray());
       store.onEdgesChange = (c) => edgeChanges.push(c.toArray());
     });
 
-    it('updateNode emits a single update change carrying only the partial', () => {
+    it('updateNode emits a single update change carrying only the partial', async () => {
       service.updateNode('1', { width: 80 });
+      await flushed();
       expect(nodeChanges).toEqual([[{ id: '1', type: 'update', item: { width: 80 } }]]);
       expect(store.nodes()[0].width).toBe(80);
     });
 
-    it('updateNode resolves an updater function against the current node first', () => {
+    it('updateNode resolves an updater function against the current node first', async () => {
       service.updateNode('1', (n) => ({ position: { x: n.position.x + 5, y: 7 } }));
+      await flushed();
       expect(nodeChanges).toEqual([[{ id: '1', type: 'position', position: { x: 5, y: 7 } }]]);
     });
 
-    it('updateNodeData emits a merging data change (no replace flag)', () => {
+    it('updateNodeData emits a merging data change (no replace flag)', async () => {
       service.updateNodeData('1', { label: 'new' });
+      await flushed();
       expect(nodeChanges).toEqual([[{ id: '1', type: 'data', data: { label: 'new' } }]]);
       expect(store.nodes()[0].data).toEqual({ label: 'new', keep: true });
     });
 
-    it('updateNodeData passes the current node to an updater function', () => {
+    it('updateNodeData passes the current node to an updater function', async () => {
       const current = store.nodes()[0];
       let received: Node | undefined;
       service.updateNodeData('1', (node) => {
         received = node;
         return { label: `${node.data['label']}!` };
       });
+      await flushed();
       expect(received).toBe(current);
       expect(nodeChanges).toEqual([[{ id: '1', type: 'data', data: { label: 'old!' } }]]);
       expect(store.nodes()[0].data).toEqual({ label: 'old!', keep: true });
     });
 
-    it('updateEdge / updateEdgeData emit update / data changes', () => {
+    it('updateEdge / updateEdgeData emit update / data changes', async () => {
       service.updateEdge('e1', { animated: true });
+      await flushed();
       service.updateEdgeData('e1', { b: 2 });
+      await flushed();
       expect(edgeChanges).toEqual([
         [{ id: 'e1', type: 'update', item: { animated: true } }],
         [{ id: 'e1', type: 'data', data: { b: 2 } }],
@@ -384,35 +431,43 @@ describe('NgFlowService', () => {
       expect(store.edges()[0].data).toEqual({ a: 1, b: 2 });
     });
 
-    it('all four return early for an unknown id', () => {
+    it('all four return early for an unknown id', async () => {
       service.updateNode('ghost', { width: 1 });
+      await flushed();
       service.updateNodeData('ghost', { x: 1 });
+      await flushed();
       service.updateEdge('ghost', { animated: true });
+      await flushed();
       service.updateEdgeData('ghost', { x: 1 });
+      await flushed();
       expect(nodeChanges).toEqual([]);
       expect(edgeChanges).toEqual([]);
     });
 
-    it('addNodes / addEdges emit add changes carrying the id', () => {
+    it('addNodes / addEdges emit add changes carrying the id', async () => {
       const n2 = makeNode('2');
       const e2 = makeEdge('e2', '1', '2');
       service.addNodes(n2);
+      await flushed();
       service.addEdges([e2]);
+      await flushed();
       expect(nodeChanges).toEqual([[{ id: '2', type: 'add', item: n2 }]]);
       expect(edgeChanges).toEqual([[{ id: 'e2', type: 'add', item: e2 }]]);
       expect(store.nodes().map((n) => n.id)).toEqual(['1', '2']);
       expect(store.edges().map((e) => e.id)).toEqual(['e1', 'e2']);
     });
 
-    it('updateNode with parentId: undefined clears the parent (store, lookup and parentLookup)', () => {
+    it('updateNode with parentId: undefined clears the parent (store, lookup and parentLookup)', async () => {
       service.setNodes([
         makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 300, height: 300 }),
         makeNode('a', { parentId: 'g', position: { x: 10, y: 10 } }),
       ]);
+      await flushed();
       expect(store.parentLookup.get('g')?.has('a')).toBe(true);
       nodeChanges = [];
 
       service.updateNode('a', { parentId: undefined });
+      await flushed();
 
       expect(nodeChanges).toEqual([[{ id: 'a', type: 'update', item: { parentId: undefined } }]]);
       expect(store.nodes().find((n) => n.id === 'a')?.parentId).toBeUndefined();
@@ -432,16 +487,17 @@ describe('NgFlowService', () => {
     const edgeChanges = () => edgeSets.map((c) => c.toArray());
 
     beforeEach(() => {
-      service.setNodes([makeNode('1', { position: { x: 10, y: 20 }, data: { label: 'old', keep: true } })]);
-      service.setEdges([makeEdge('e1', '1', '2', { data: { a: 1, b: 2 } })]);
+      seedUncontrolled(store, [makeNode('1', { position: { x: 10, y: 20 }, data: { label: 'old', keep: true } })]);
+      seedUncontrolled(store, undefined, [makeEdge('e1', '1', '2', { data: { a: 1, b: 2 } })]);
       nodeSets = [];
       edgeSets = [];
       store.onNodesChange = (c) => nodeSets.push(c);
       store.onEdgesChange = (c) => edgeSets.push(c);
     });
 
-    it('updateNode({ position }) emits exactly one position change that getByType sees', () => {
+    it('updateNode({ position }) emits exactly one position change that getByType sees', async () => {
       service.updateNode('1', { position: { x: 30, y: 40 } });
+      await flushed();
       expect(nodeChanges()).toEqual([[{ id: '1', type: 'position', position: { x: 30, y: 40 } }]]);
       expect(nodeSets[0].getByType('position')).toEqual([{ id: '1', type: 'position', position: { x: 30, y: 40 } }]);
       expect(nodeSets[0].getByType('update')).toEqual([]);
@@ -449,9 +505,10 @@ describe('NgFlowService', () => {
       expect(store.nodeLookup.get('1')!.internals.positionAbsolute).toEqual({ x: 30, y: 40 });
     });
 
-    it('updateNode({ position, data, className }) emits position + replacing data + update in one changeset', () => {
+    it('updateNode({ position, data, className }) emits position + replacing data + update in one changeset', async () => {
       const data = { label: 'new' };
       service.updateNode('1', { position: { x: 1, y: 2 }, data, className: 'hot' });
+      await flushed();
       expect(nodeChanges()).toEqual([
         [
           { id: '1', type: 'position', position: { x: 1, y: 2 } },
@@ -466,53 +523,63 @@ describe('NgFlowService', () => {
       expect(n.className).toBe('hot');
     });
 
-    it('updateNode with an unchanged position emits no position change', () => {
+    it('updateNode with an unchanged position emits no position change', async () => {
       service.updateNode('1', { position: { x: 10, y: 20 }, className: 'c' });
+      await flushed();
       expect(nodeChanges()).toEqual([[{ id: '1', type: 'update', item: { className: 'c' } }]]);
     });
 
-    it('updateNode with only an unchanged position (or the same data object) emits nothing', () => {
+    it('updateNode with only an unchanged position (or the same data object) emits nothing', async () => {
       const sameData = store.nodes()[0].data;
       service.updateNode('1', { position: { x: 10, y: 20 } });
+      await flushed();
       service.updateNode('1', { data: sameData });
+      await flushed();
       service.updateNode('1', {});
+      await flushed();
       expect(nodeSets).toEqual([]);
     });
 
-    it('updateNode(..., { replace: true }) with a full node emits one replace change', () => {
+    it('updateNode(..., { replace: true }) with a full node emits one replace change', async () => {
       const full = makeNode('1', { position: { x: 5, y: 5 }, data: { only: 1 } });
       service.updateNode('1', full, { replace: true });
+      await flushed();
       expect(nodeChanges()).toEqual([[{ id: '1', type: 'replace', item: full }]]);
       expect(store.nodes()[0].data).toEqual({ only: 1 });
       expect(store.nodes()[0].position).toEqual({ x: 5, y: 5 });
     });
 
-    it('updateNode(..., { replace: true }) with a partial falls back to the split', () => {
+    it('updateNode(..., { replace: true }) with a partial falls back to the split', async () => {
       service.updateNode('1', { className: 'p' }, { replace: true });
+      await flushed();
       expect(nodeChanges()).toEqual([[{ id: '1', type: 'update', item: { className: 'p' } }]]);
     });
 
-    it('updateNodeData(..., { replace: true }) replaces data entirely', () => {
+    it('updateNodeData(..., { replace: true }) replaces data entirely', async () => {
       service.updateNodeData('1', { label: 'only' }, { replace: true });
+      await flushed();
       expect(nodeChanges()).toEqual([[{ id: '1', type: 'data', data: { label: 'only' }, replace: true }]]);
       expect(store.nodes()[0].data).toEqual({ label: 'only' });
     });
 
-    it('updateNodeData updater + { replace: true } receives the node and replaces data', () => {
+    it('updateNodeData updater + { replace: true } receives the node and replaces data', async () => {
       service.updateNodeData('1', (node) => ({ moved: node.position.x }), { replace: true });
+      await flushed();
       expect(store.nodes()[0].data).toEqual({ moved: 10 });
     });
 
-    it('updateEdge(..., { replace: true }) with a full edge emits one replace change', () => {
+    it('updateEdge(..., { replace: true }) with a full edge emits one replace change', async () => {
       const full = makeEdge('e1', '1', '2', { animated: true });
       service.updateEdge('e1', full, { replace: true });
+      await flushed();
       expect(edgeChanges()).toEqual([[{ id: 'e1', type: 'replace', item: full }]]);
       expect(store.edges()[0].data).toBeUndefined();
       expect(store.edges()[0].animated).toBe(true);
     });
 
-    it('updateEdge({ data, label }) emits a replacing data change + update', () => {
+    it('updateEdge({ data, label }) emits a replacing data change + update', async () => {
       service.updateEdge('e1', { data: { z: 9 }, label: 'L' });
+      await flushed();
       expect(edgeChanges()).toEqual([
         [
           { id: 'e1', type: 'data', data: { z: 9 }, replace: true },
@@ -523,24 +590,27 @@ describe('NgFlowService', () => {
       expect(store.edges()[0].label).toBe('L');
     });
 
-    it('updateEdge with the same data object and nothing else emits nothing', () => {
+    it('updateEdge with the same data object and nothing else emits nothing', async () => {
       service.updateEdge('e1', { data: store.edges()[0].data });
+      await flushed();
       expect(edgeSets).toEqual([]);
     });
 
-    it('updateEdgeData passes the current edge to an updater function', () => {
+    it('updateEdgeData passes the current edge to an updater function', async () => {
       let received: Edge | undefined;
       service.updateEdgeData('e1', (edge) => {
         received = edge;
         return { b: (edge.data!['b'] as number) + 1, from: edge.source };
       });
+      await flushed();
       expect(received?.id).toBe('e1');
       expect(edgeChanges()).toEqual([[{ id: 'e1', type: 'data', data: { b: 3, from: '1' } }]]);
       expect(store.edges()[0].data).toEqual({ a: 1, b: 3, from: '1' });
     });
 
-    it('updateEdgeData(..., { replace: true }) replaces data entirely', () => {
+    it('updateEdgeData(..., { replace: true }) replaces data entirely', async () => {
       service.updateEdgeData('e1', { only: true }, { replace: true });
+      await flushed();
       expect(edgeChanges()).toEqual([[{ id: 'e1', type: 'data', data: { only: true }, replace: true }]]);
       expect(store.edges()[0].data).toEqual({ only: true });
     });
@@ -549,12 +619,14 @@ describe('NgFlowService', () => {
   // ── updateNode({ position }) is applied immutably (full applyTo path) ──
 
   describe('updateNode({ position }) applies immutably', () => {
-    it('replaces the node object and leaves the host object untouched', () => {
+    it('replaces the node object and leaves the host object untouched', async () => {
       const host = makeNode('a', { position: { x: 1, y: 2 } });
       const hostPosition = host.position;
       service.setNodes([host, makeNode('b')]);
+      await flushed();
       const otherBefore = store.nodes()[1];
       service.updateNode('a', { position: { x: 30, y: 40 } });
+      await flushed();
       const next = store.nodes().find((n) => n.id === 'a')!;
       expect(next).not.toBe(host);
       expect(next.position).toEqual({ x: 30, y: 40 });
@@ -565,48 +637,58 @@ describe('NgFlowService', () => {
       expect(store.nodeLookup.get('a')!.internals.positionAbsolute).toEqual({ x: 30, y: 40 });
     });
 
-    it('changeParent does not mutate the host object either', () => {
+    it('changeParent does not mutate the host object either', async () => {
       const group = makeNode('g', { type: 'group', position: { x: 100, y: 50 }, width: 300, height: 300 });
       const host = makeNode('a', { position: { x: 150, y: 80 }, width: 20, height: 20 });
       service.setNodes([group, host]);
+      await flushed();
       service.changeParent('a', 'g');
+      await flushed();
       expect(host.position).toEqual({ x: 150, y: 80 });
       expect(host.parentId).toBeUndefined();
       expect(store.nodes().find((n) => n.id === 'a')).not.toBe(host);
     });
-    it('moves a parented child: absolute = parent absolute + new position', () => {
+    it('moves a parented child: absolute = parent absolute + new position', async () => {
       service.setNodes([
         makeNode('g', { type: 'group', position: { x: 100, y: 50 }, width: 300, height: 300 }),
         makeNode('a', { parentId: 'g', position: { x: 10, y: 10 }, width: 20, height: 20 }),
       ]);
+      await flushed();
       service.updateNode('a', { position: { x: 40, y: 60 } });
+      await flushed();
       expect(store.nodes().find((n) => n.id === 'a')!.position).toEqual({ x: 40, y: 60 });
       expect(store.nodeLookup.get('a')!.position).toEqual({ x: 40, y: 60 });
       expect(store.nodeLookup.get('a')!.internals.positionAbsolute).toEqual({ x: 140, y: 110 });
     });
 
-    it('moves a parent: its children follow', () => {
+    it('moves a parent: its children follow', async () => {
       service.setNodes([
         makeNode('g', { type: 'group', position: { x: 100, y: 50 }, width: 300, height: 300 }),
         makeNode('a', { parentId: 'g', position: { x: 10, y: 10 }, width: 20, height: 20 }),
       ]);
+      await flushed();
       service.updateNode('g', { position: { x: 200, y: 150 } });
+      await flushed();
       expect(store.nodeLookup.get('g')!.internals.positionAbsolute).toEqual({ x: 200, y: 150 });
       expect(store.nodeLookup.get('a')!.internals.positionAbsolute).toEqual({ x: 210, y: 160 });
       expect(store.nodeLookup.get('a')!.position).toEqual({ x: 10, y: 10 });
     });
 
-    it('moves a top-level node with a non-zero origin: absolute is origin-corrected', () => {
+    it('moves a top-level node with a non-zero origin: absolute is origin-corrected', async () => {
       store.nodeOrigin.set([0.5, 0.5]);
       service.setNodes([makeNode('a', { position: { x: 0, y: 0 }, width: 40, height: 20 })]);
+      await flushed();
       service.updateNode('a', { position: { x: 100, y: 100 } });
+      await flushed();
       expect(store.nodes()[0].position).toEqual({ x: 100, y: 100 });
       expect(store.nodeLookup.get('a')!.internals.positionAbsolute).toEqual({ x: 80, y: 90 });
     });
 
-    it('honours a per-node origin as well', () => {
+    it('honours a per-node origin as well', async () => {
       service.setNodes([makeNode('a', { position: { x: 0, y: 0 }, width: 40, height: 20, origin: [1, 1] })]);
+      await flushed();
       service.updateNode('a', { position: { x: 100, y: 100 } });
+      await flushed();
       expect(store.nodeLookup.get('a')!.internals.positionAbsolute).toEqual({ x: 60, y: 80 });
     });
   });
@@ -626,14 +708,16 @@ describe('NgFlowService', () => {
       store.onNodesChange = (c) => nodeSets.push(c);
     }
 
-    it('moves a top-level node into a parent, keeping it in place, in one update + position changeset', () => {
+    it('moves a top-level node into a parent, keeping it in place, in one update + position changeset', async () => {
       service.setNodes([
         makeNode('g', { type: 'group', position: { x: 50, y: 60 }, width: 400, height: 400 }),
         makeNode('a', { position: { x: 200, y: 200 }, width: 50, height: 50 }),
       ]);
+      await flushed();
       const before = abs('a');
       listen();
       service.changeParent('a', 'g');
+      await flushed();
       expect(nodeSets.length).toBe(1);
       expect(nodeSets[0].toArray()).toEqual([
         { id: 'a', type: 'position', position: { x: 150, y: 140 } },
@@ -645,14 +729,16 @@ describe('NgFlowService', () => {
       expect(abs('a')).toEqual(before);
     });
 
-    it('moves a child out of its parent with null, keeping it in place', () => {
+    it('moves a child out of its parent with null, keeping it in place', async () => {
       service.setNodes([
         makeNode('g', { type: 'group', position: { x: 50, y: 60 }, width: 400, height: 400 }),
         makeNode('a', { parentId: 'g', position: { x: 10, y: 20 }, width: 50, height: 50 }),
       ]);
+      await flushed();
       const before = abs('a');
       listen();
       service.changeParent('a', null);
+      await flushed();
       expect(nodeSets[0].toArray()).toEqual([
         { id: 'a', type: 'position', position: { x: 60, y: 80 } },
         { id: 'a', type: 'update', item: { parentId: undefined } },
@@ -662,83 +748,98 @@ describe('NgFlowService', () => {
       expect(abs('a')).toEqual(before);
     });
 
-    it('moves a node into a nested parent, keeping it in place', () => {
+    it('moves a node into a nested parent, keeping it in place', async () => {
       service.setNodes([
         makeNode('outer', { type: 'group', position: { x: 100, y: 100 }, width: 500, height: 500 }),
         makeNode('inner', { type: 'group', parentId: 'outer', position: { x: 30, y: 40 }, width: 300, height: 300 }),
         makeNode('a', { position: { x: 400, y: 300 }, width: 50, height: 50 }),
       ]);
+      await flushed();
       const before = abs('a');
       service.changeParent('a', 'inner');
+      await flushed();
       expect(service.getNode('a')?.parentId).toBe('inner');
       expect(service.getNode('a')?.position).toEqual({ x: 270, y: 160 });
       expect(abs('a')).toEqual(before);
     });
 
-    it('moves a node between parents, keeping it in place', () => {
+    it('moves a node between parents, keeping it in place', async () => {
       service.setNodes([
         makeNode('g1', { type: 'group', position: { x: 0, y: 0 }, width: 300, height: 300 }),
         makeNode('g2', { type: 'group', position: { x: 500, y: 100 }, width: 300, height: 300 }),
         makeNode('a', { parentId: 'g1', position: { x: 20, y: 30 }, width: 50, height: 50 }),
       ]);
+      await flushed();
       const before = abs('a');
       service.changeParent('a', 'g2');
+      await flushed();
       expect(service.getNode('a')?.parentId).toBe('g2');
       expect(service.getNode('a')?.position).toEqual({ x: -480, y: -70 });
       expect(abs('a')).toEqual(before);
     });
 
-    it('keeps the node in place with a non-zero nodeOrigin (into, nested and out)', () => {
+    it('keeps the node in place with a non-zero nodeOrigin (into, nested and out)', async () => {
       store.nodeOrigin.set([0.5, 0.5]);
       service.setNodes([
         makeNode('outer', { type: 'group', position: { x: 300, y: 300 }, width: 400, height: 400 }),
         makeNode('inner', { type: 'group', parentId: 'outer', position: { x: 100, y: 100 }, width: 200, height: 200 }),
         makeNode('a', { position: { x: 500, y: 500 }, width: 40, height: 20 }),
       ]);
+      await flushed();
       const before = abs('a');
       expect(before).toEqual({ x: 480, y: 490 });
 
       service.changeParent('a', 'outer');
+      await flushed();
       expect(service.getNode('a')?.parentId).toBe('outer');
       expect(abs('a')).toEqual(before);
 
       service.changeParent('a', 'inner');
+      await flushed();
       expect(service.getNode('a')?.parentId).toBe('inner');
       expect(abs('a')).toEqual(before);
 
       service.changeParent('a', null);
+      await flushed();
       expect(service.getNode('a')?.parentId).toBeUndefined();
       expect(service.getNode('a')?.position).toEqual({ x: 500, y: 500 });
       expect(abs('a')).toEqual(before);
     });
 
-    it('keeps the node in place with a per-node origin', () => {
+    it('keeps the node in place with a per-node origin', async () => {
       service.setNodes([
         makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
         makeNode('a', { position: { x: 200, y: 200 }, width: 40, height: 20, origin: [1, 0.5] }),
       ]);
+      await flushed();
       const before = abs('a');
       service.changeParent('a', 'g');
+      await flushed();
       expect(service.getNode('a')?.parentId).toBe('g');
       expect(abs('a')).toEqual(before);
     });
 
-    it('is a no-op when parentId === nodeId', () => {
+    it('is a no-op when parentId === nodeId', async () => {
       service.setNodes([makeNode('a', { position: { x: 1, y: 2 }, width: 10, height: 10 })]);
+      await flushed();
       listen();
       service.changeParent('a', 'a');
+      await flushed();
       expect(nodeSets).toEqual([]);
       expect(service.getNode('a')?.parentId).toBeUndefined();
     });
 
-    it('warns and changes nothing for a missing node or a missing parent', () => {
+    it('warns and changes nothing for a missing node or a missing parent', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       onTestFinished(() => warn.mockRestore());
       service.setNodes([makeNode('a', { position: { x: 1, y: 2 }, width: 10, height: 10 })]);
+      await flushed();
       const before = abs('a');
       listen();
       service.changeParent('ghost', null);
+      await flushed();
       service.changeParent('a', 'ghost-parent');
+      await flushed();
       expect(warn).toHaveBeenCalledTimes(2);
       expect(nodeSets).toEqual([]);
       expect(service.getNode('a')?.parentId).toBeUndefined();
@@ -749,20 +850,24 @@ describe('NgFlowService', () => {
   // ── updateEdge / updateEdgeData ───────────────────────────────────────
 
   describe('updateEdge mutation correctness', () => {
-    it('updateEdge with function-updater', () => {
+    it('updateEdge with function-updater', async () => {
       service.setEdges([makeEdge('e1', '1', '2', { label: 'v1' })]);
+      await flushed();
 
       service.updateEdge('e1', (edge) => ({
         label: edge.label + '-v2',
       }));
+      await flushed();
 
       expect(store.edges()[0].label).toBe('v1-v2');
     });
 
-    it('updateEdgeData merges shallowly', () => {
+    it('updateEdgeData merges shallowly', async () => {
       service.setEdges([makeEdge('e1', '1', '2', { data: { a: 1, b: 2 } })]);
+      await flushed();
 
       service.updateEdgeData('e1', { b: 99, c: 3 });
+      await flushed();
 
       expect(store.edges()[0].data).toEqual({ a: 1, b: 99, c: 3 });
     });
@@ -771,20 +876,22 @@ describe('NgFlowService', () => {
   // ── selectNodesData: reads from nodeLookup, not nodes array ───────────
 
   describe('selectNodesData reads from nodeLookup', () => {
-    it('returns data from internal userNode, which stays in sync after updates', () => {
+    it('returns data from internal userNode, which stays in sync after updates', async () => {
       service.setNodes([
         makeNode('1', { data: { label: 'A' }, type: 'custom' }),
         makeNode('2', { data: { label: 'B' } }),
       ]);
+      await flushed();
 
       const sig = service.selectNodesData(['1', '2']);
       expect(sig()).toHaveLength(2);
       expect(sig()[0]).toEqual(expect.objectContaining({ id: '1', type: 'custom' }));
     });
 
-    it('keeps the same array when node data is unchanged', () => {
+    it('keeps the same array when node data is unchanged', async () => {
       const data = { label: 'A' };
       service.setNodes([makeNode('a', { data })]);
+      await flushed();
 
       const sig = service.selectNodesData(['a']);
       const first = sig();
@@ -793,19 +900,22 @@ describe('NgFlowService', () => {
       expect(sig()).toBe(first);
     });
 
-    it('emits a new value when node data changes', () => {
+    it('emits a new value when node data changes', async () => {
       service.setNodes([makeNode('a', { data: { label: 'A' } })]);
+      await flushed();
 
       const sig = service.selectNodesData(['a']);
       const first = sig();
       service.updateNodeData('a', { label: 'B' });
+      await flushed();
 
       expect(sig()).not.toBe(first);
       expect(sig()[0].data).toEqual({ label: 'B' });
     });
 
-    it('filters out IDs that no longer exist in nodeLookup', () => {
+    it('filters out IDs that no longer exist in nodeLookup', async () => {
       service.setNodes([makeNode('1')]);
+      await flushed();
       const sig = service.selectNodesData(['1', 'gone']);
       expect(sig()).toHaveLength(1);
     });
@@ -824,90 +934,111 @@ describe('NgFlowService', () => {
       return { count: () => n, stop: () => ref.destroy() };
     }
 
-    it('selectNode / selectEdge return the very objects held in nodes() / edges()', () => {
+    it('selectNode / selectEdge return the very objects held in nodes() / edges()', async () => {
       service.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       service.setEdges([{ id: 'e1', source: 'a', target: 'b' }]);
+      await flushed();
       const a = service.selectNode('a');
       const e1 = service.selectEdge('e1');
       expect(a()).toBe(store.nodes()[0]);
       expect(e1()).toBe(store.edges()[0]);
 
       service.updateNode('a', { position: { x: 5, y: 5 } });
+      await flushed();
       expect(a()).toBe(store.nodes()[0]);
       store.emitNodeChanges([{ id: 'a', type: 'position', position: { x: 9, y: 9 } }]);
       expect(a()).toBe(store.nodes()[0]);
       expect(a()?.position).toEqual({ x: 9, y: 9 });
 
       service.updateEdge('e1', { label: 'x' });
+      await flushed();
       expect(e1()).toBe(store.edges()[0]);
       expect(e1()?.label).toBe('x');
     });
 
-    it('selectNode returns the node, undefined when missing, and updates on change', () => {
+    it('selectNode returns the node, undefined when missing, and updates on change', async () => {
       service.setNodes([makeNode('a', { data: { l: 1 } }), makeNode('b')]);
+      await flushed();
       const a = service.selectNode('a');
       expect(a()?.id).toBe('a');
       expect(service.selectNode('nope')()).toBeUndefined();
       service.updateNodeData('a', { l: 2 });
+      await flushed();
       expect(a()?.data).toEqual({ l: 2 });
     });
 
-    it('selectNode does not notify when another node changes', () => {
+    it('selectNode does not notify when another node changes', async () => {
       service.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       const probe = countNotifications(service.selectNode('a'));
       const before = probe.count();
       service.updateNodeData('b', { x: 1 });
+      await flushed();
       TestBed.flushEffects();
       expect(probe.count()).toBe(before);
       service.updateNodeData('a', { x: 1 });
+      await flushed();
       TestBed.flushEffects();
       expect(probe.count()).toBe(before + 1);
       probe.stop();
     });
 
-    it('selectEdge returns the edge, undefined when missing, and updates on change', () => {
+    it('selectEdge returns the edge, undefined when missing, and updates on change', async () => {
       service.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       service.setEdges([makeEdge('e1', 'a', 'b'), makeEdge('e2', 'b', 'a')]);
+      await flushed();
       const e1 = service.selectEdge('e1');
       expect(e1()?.id).toBe('e1');
       expect(service.selectEdge('nope')()).toBeUndefined();
       service.updateEdgeData('e1', { w: 2 });
+      await flushed();
       expect(e1()?.data).toEqual({ w: 2 });
     });
 
-    it('selectEdge does not notify when another edge changes', () => {
+    it('selectEdge does not notify when another edge changes', async () => {
       service.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       service.setEdges([makeEdge('e1', 'a', 'b'), makeEdge('e2', 'b', 'a')]);
+      await flushed();
       const probe = countNotifications(service.selectEdge('e1'));
       const before = probe.count();
       service.updateEdgeData('e2', { w: 1 });
+      await flushed();
       TestBed.flushEffects();
       expect(probe.count()).toBe(before);
       service.updateEdgeData('e1', { w: 1 });
+      await flushed();
       TestBed.flushEffects();
       expect(probe.count()).toBe(before + 1);
       probe.stop();
     });
 
-    it('selectInternalNodes keeps order, collapses duplicates, skips missing and handles empty', () => {
+    it('selectInternalNodes keeps order, collapses duplicates, skips missing and handles empty', async () => {
       service.setNodes([makeNode('a'), makeNode('b'), makeNode('c')]);
+      await flushed();
       expect(service.selectInternalNodes([])()).toEqual([]);
       const sig = service.selectInternalNodes(['c', 'a', 'c', 'gone']);
       expect(sig().map(n => n.id)).toEqual(['c', 'a']);
     });
 
-    it('selectInternalNodes updates when a node is removed and keeps identity otherwise', () => {
+    it('selectInternalNodes updates when a node is removed and keeps identity otherwise', async () => {
       service.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       const sig = service.selectInternalNodes(['a', 'b']);
       const first = sig();
       service.updateNodeData('zzz', {});
+      await flushed();
       expect(sig()).toBe(first);
       service.setNodes([makeNode('a')]);
+      await flushed();
       expect(sig().map(n => n.id)).toEqual(['a']);
     });
 
-    it('selectInternalNode does not notify when an unrelated node moves', () => {
+    it('selectInternalNode does not notify when an unrelated node moves', async () => {
       service.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       const probe = countNotifications(service.selectInternalNode('a'));
       const before = probe.count();
       store.emitNodeChanges([{ id: 'b', type: 'position', position: { x: 9, y: 9 } }]);
@@ -925,8 +1056,9 @@ describe('NgFlowService', () => {
       return () => n;
     }
 
-    it('a position change of its own node notifies, another node does not', () => {
+    it('a position change of its own node notifies, another node does not', async () => {
       service.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       const c1 = probe(service.selectNode('a'));
       const c2 = probe(service.selectInternalNode('a'));
       const c3 = probe(service.selectInternalNodes(['a', 'b']));
@@ -943,8 +1075,9 @@ describe('NgFlowService', () => {
       expect(service.selectNode('a')()?.position).toEqual({ x: 7, y: 7 });
     });
 
-    it('toggling dragging notifies', () => {
+    it('toggling dragging notifies', async () => {
       service.setNodes([makeNode('a'), makeNode('b')]);
+      await flushed();
       const c1 = probe(service.selectNode('a'));
       const c2 = probe(service.selectInternalNode('a'));
       const c3 = probe(service.selectInternalNodes(['a', 'b']));
@@ -956,12 +1089,13 @@ describe('NgFlowService', () => {
   });
 
   describe('selectInternalNode with parented movers', () => {
-    it('does not notify for an unrelated node when a parented node moves', () => {
+    it('does not notify for an unrelated node when a parented node moves', async () => {
       service.setNodes([
         makeNode('a'),
         makeNode('p'),
         makeNode('c', { parentId: 'p' }),
       ]);
+      await flushed();
       let n = 0;
       const sig = service.selectInternalNode('a');
       TestBed.runInInjectionContext(() => effect(() => { sig(); n++; }));
@@ -976,8 +1110,9 @@ describe('NgFlowService', () => {
   // ── middleware registration/unregistration ─────────────────────────────
 
   describe('middleware lifecycle', () => {
-    it('registered middleware intercepts changes', () => {
+    it('registered middleware intercepts changes', async () => {
       service.setNodes([makeNode('1'), makeNode('2')]);
+      await flushed();
       const spy = vi.fn();
       store.onNodesChange = spy;
 
@@ -994,8 +1129,9 @@ describe('NgFlowService', () => {
       expect(spy).toHaveBeenCalled();
     });
 
-    it('multiple middleware run in registration order', () => {
+    it('multiple middleware run in registration order', async () => {
       service.setNodes([makeNode('1')]);
+      await flushed();
       const order: string[] = [];
 
       service.onNodesChangeMiddleware('first', (changes) => {
@@ -1110,28 +1246,31 @@ describe('NgFlowService', () => {
       store.height.set(600);
     }
 
-    it('return null without panZoom', () => {
+    it('return null without panZoom', async () => {
       service.setNodes([makeNode('a')]);
+      await flushed();
       expect(service.measureFitView()).toBeNull();
       expect(service.measureFitBounds({ x: 0, y: 0, width: 10, height: 10 })).toBeNull();
     });
 
-    it('measureFitView flags a min-zoom clamp', () => {
+    it('measureFitView flags a min-zoom clamp', async () => {
       withPanZoom();
       store.minZoom.set(0.5);
       service.setNodes([
         makeNode('a', { width: 100, height: 50 }),
         makeNode('b', { position: { x: 100000, y: 0 }, width: 100, height: 50 }),
       ]);
+      await flushed();
       const m = service.measureFitView()!;
       expect(m.clamped).toBe(true);
       expect(m.zoom).toBeCloseTo(0.5, 5);
     });
 
-    it('measureFitView does not flag a single small node', () => {
+    it('measureFitView does not flag a single small node', async () => {
       withPanZoom();
       store.minZoom.set(0.5);
       service.setNodes([makeNode('a', { width: 100, height: 50 })]);
+      await flushed();
       expect(service.measureFitView()!.clamped).toBe(false);
     });
 
@@ -1163,8 +1302,8 @@ describe('NgFlowService', () => {
 
   describe('connection queries (#6114)', () => {
     beforeEach(() => {
-      service.setNodes([makeNode('a'), makeNode('b'), makeNode('c'), makeNode('d')]);
-      service.setEdges([
+      seedUncontrolled(store, [makeNode('a'), makeNode('b'), makeNode('c'), makeNode('d')]);
+      seedUncontrolled(store, undefined, [
         makeEdge('e1', 'a', 'b', { sourceHandle: 'h1' }),
         makeEdge('e2', 'a', 'c', { sourceHandle: 'h2' }),
         makeEdge('e3', 'd', 'a', { targetHandle: 't1' }),
@@ -1180,10 +1319,11 @@ describe('NgFlowService', () => {
       expect(service.getNodeConnections({ nodeId: 'zz' })).toEqual([]);
     });
 
-    it('selectNodeConnections takes the same params and tracks edge changes', () => {
+    it('selectNodeConnections takes the same params and tracks edge changes', async () => {
       const sig = service.selectNodeConnections({ nodeId: 'a', type: 'source' });
       expect(ids(sig())).toEqual(['e1', 'e2']);
       service.setEdges([makeEdge('e1', 'a', 'b', { sourceHandle: 'h1' })]);
+      await flushed();
       expect(ids(sig())).toEqual(['e1']);
     });
 
@@ -1204,6 +1344,7 @@ describe('setNodePositions / applyLayout', () => {
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     service = TestBed.inject(NgFlowService);
   });
 
@@ -1213,6 +1354,7 @@ describe('setNodePositions / applyLayout', () => {
       { id: 'b', data: {}, position: { x: 0, y: 0 } },
     ]);
     await service.setNodePositions({ a: { x: 10, y: 20 }, b: { x: 30, y: 40 } });
+    await flushed();
     expect(store.nodeLookup.get('a')!.position).toEqual({ x: 10, y: 20 });
     expect(store.nodeLookup.get('b')!.position).toEqual({ x: 30, y: 40 });
   });
@@ -1220,6 +1362,7 @@ describe('setNodePositions / applyLayout', () => {
   it('setNodePositions skips unknown ids without throwing', async () => {
     store.setNodes([{ id: 'a', data: {}, position: { x: 0, y: 0 } }]);
     await service.setNodePositions({ a: { x: 1, y: 1 }, ghost: { x: 9, y: 9 } });
+    await flushed();
     expect(store.nodeLookup.get('a')!.position).toEqual({ x: 1, y: 1 });
   });
 
@@ -1227,6 +1370,7 @@ describe('setNodePositions / applyLayout', () => {
     store.setNodes([{ id: 'a', data: {}, position: { x: 0, y: 0 } }]);
     const tween = vi.spyOn(store, 'tweenNodePositions').mockResolvedValue();
     await service.setNodePositions({ a: { x: 100, y: 0 } }, { animate: { duration: 150 } });
+    await flushed();
     expect(tween).toHaveBeenCalledWith({ a: { x: 100, y: 0 } }, 150);
   });
 
@@ -1235,6 +1379,7 @@ describe('setNodePositions / applyLayout', () => {
     store.setNodes([{ id: 'a', data: {}, position: { x: 0, y: 0 } }]);
     const tween = vi.spyOn(store, 'tweenNodePositions');
     await service.setNodePositions({ a: { x: 5, y: 5 } }, { animate: false });
+    await flushed();
     expect(tween).not.toHaveBeenCalled();
     expect(store.nodeLookup.get('a')!.position).toEqual({ x: 5, y: 5 });
   });
@@ -1247,6 +1392,7 @@ describe('setNodePositions / applyLayout', () => {
     store.setEdges([{ id: 'e', source: 'a', target: 'b' }]);
     const layoutFn = vi.fn().mockReturnValue({ a: { x: 0, y: 0 }, b: { x: 0, y: 120 } });
     await service.applyLayout(layoutFn, { direction: 'TB' });
+    await flushed();
     expect(layoutFn).toHaveBeenCalledOnce();
     const [nodesArg, edgesArg, optsArg] = layoutFn.mock.calls[0];
     expect(nodesArg.map((n: { id: string }) => n.id)).toEqual(['a', 'b']);
@@ -1258,6 +1404,7 @@ describe('setNodePositions / applyLayout', () => {
   it('applyLayout awaits async layout functions', async () => {
     store.setNodes([{ id: 'a', data: {}, position: { x: 0, y: 0 } }]);
     await service.applyLayout(async () => ({ a: { x: 42, y: 42 } }));
+    await flushed();
     expect(store.nodeLookup.get('a')!.position).toEqual({ x: 42, y: 42 });
   });
 
@@ -1295,6 +1442,7 @@ describe('setNodePositions / applyLayout', () => {
     store.domNode.set(fakeContainer({ a: { w: 300, h: 120 } }));
     const layoutFn = vi.fn().mockReturnValue({ a: { x: 0, y: 0 } });
     await service.applyLayout(layoutFn);
+    await flushed();
     const nodesArg = layoutFn.mock.calls[0][0] as Array<{ id: string; measured?: { width?: number; height?: number } }>;
     expect(nodesArg[0].measured).toEqual({ width: 300, height: 120 });
     expect(store.nodeLookup.get('a')!.measured).not.toEqual({ width: 300, height: 120 });
@@ -1305,6 +1453,7 @@ describe('setNodePositions / applyLayout', () => {
     store.domNode.set(fakeContainer({}));
     const layoutFn = vi.fn().mockReturnValue({ a: { x: 0, y: 0 } });
     await service.applyLayout(layoutFn);
+    await flushed();
     const nodesArg = layoutFn.mock.calls[0][0] as Array<{ measured?: { width?: number; height?: number } }>;
     expect(nodesArg[0].measured).toEqual({ width: 10, height: 10 });
   });
@@ -1318,6 +1467,7 @@ describe('setNodePositions / applyLayout', () => {
     store.domNode.set(fakeContainer({}, { e: { w: 140, h: 22 } }));
     const layoutFn = vi.fn().mockReturnValue({});
     await service.applyLayout(layoutFn);
+    await flushed();
     const edgesArg = layoutFn.mock.calls[0][1] as Array<{ id: string; labelWidth?: number; labelHeight?: number }>;
     expect(edgesArg[0].labelWidth).toBe(140);
     expect(edgesArg[0].labelHeight).toBe(22);
@@ -1333,6 +1483,7 @@ describe('setNodePositions / applyLayout', () => {
     store.domNode.set(fakeContainer({}, {}, { e: { w: 90, h: 18 } }));
     const layoutFn = vi.fn().mockReturnValue({});
     await service.applyLayout(layoutFn);
+    await flushed();
     const edgesArg = layoutFn.mock.calls[0][1] as Array<{ labelWidth?: number; labelHeight?: number }>;
     expect(edgesArg[0].labelWidth).toBe(90);
     expect(edgesArg[0].labelHeight).toBe(18);
@@ -1346,6 +1497,7 @@ describe('setNodePositions / applyLayout', () => {
     store.setEdges([{ id: 'e', source: 'a', target: 'b', label: 'rel' }]);
     const layoutFn = vi.fn().mockReturnValue({});
     await service.applyLayout(layoutFn);
+    await flushed();
     const edgesArg = layoutFn.mock.calls[0][1] as Array<{ labelWidth?: number }>;
     expect(edgesArg[0].labelWidth).toBeUndefined();
   });
@@ -1363,6 +1515,7 @@ describe('setNodePositions / applyLayout', () => {
     seed();
     store.domNode.set(null);
     await service.applyLayout(layoutNodes, { direction: 'TB' });
+    await flushed();
     const unmeasuredGap =
       store.nodeLookup.get('b')!.position.y - store.nodeLookup.get('a')!.position.y;
 
@@ -1373,6 +1526,7 @@ describe('setNodePositions / applyLayout', () => {
       fakeContainer({ a: { w: 100, h: 300 }, b: { w: 100, h: 40 } }, { e: { w: 120, h: 24 } }),
     );
     await service.applyLayout(layoutNodes, { direction: 'TB' });
+    await flushed();
     const measuredGap =
       store.nodeLookup.get('b')!.position.y - store.nodeLookup.get('a')!.position.y;
 
@@ -1429,6 +1583,7 @@ describe('setNodePositions / applyLayout', () => {
       () => ({ g: { x: 200, y: 200 }, c: { x: 224, y: 264 } }),
       { coordinateSpace: 'absolute', animate: false },
     );
+    await flushed();
     expect(service.getAbsolutePosition('c')).toEqual({ x: 224, y: 264 });
     expect(store.nodeLookup.get('c')!.internals.positionAbsolute).toEqual({ x: 224, y: 264 });
   });
@@ -1444,29 +1599,34 @@ describe('collapse writers', () => {
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     service = TestBed.inject(NgFlowService);
   });
 
-  it('setNodeCollapsed emits a replace change carrying collapsed', () => {
+  it('setNodeCollapsed emits a replace change carrying collapsed', async () => {
     store.setNodes([{ id: 'g', data: {}, position: { x: 0, y: 0 } }]);
     const changes: unknown[] = [];
     store.onNodesChange = (c) => changes.push(...c.toArray());
     service.setNodeCollapsed('g', true);
+    await flushed();
     expect(store.nodeLookup.get('g')!.collapsed).toBe(true);
     expect(changes).toEqual([{ id: 'g', type: 'replace', item: expect.objectContaining({ id: 'g', collapsed: true }) }]);
   });
 
-  it('toggleNodeCollapsed flips the current value', () => {
+  it('toggleNodeCollapsed flips the current value', async () => {
     store.setNodes([{ id: 'g', data: {}, position: { x: 0, y: 0 }, collapsed: true }]);
     service.toggleNodeCollapsed('g');
+    await flushed();
     expect(store.nodeLookup.get('g')!.collapsed).toBe(false);
     service.toggleNodeCollapsed('g');
+    await flushed();
     expect(store.nodeLookup.get('g')!.collapsed).toBe(true);
   });
 
-  it('toggleNodeCollapsed on a node with no collapsed field sets it to true', () => {
+  it('toggleNodeCollapsed on a node with no collapsed field sets it to true', async () => {
     store.setNodes([{ id: 'g', data: {}, position: { x: 0, y: 0 } }]);
     service.toggleNodeCollapsed('g');
+    await flushed();
     expect(store.nodeLookup.get('g')!.collapsed).toBe(true);
   });
 
@@ -1486,6 +1646,7 @@ describe('setNodePositions coordinateSpace', () => {
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     service = TestBed.inject(NgFlowService);
   });
 
@@ -1495,12 +1656,14 @@ describe('setNodePositions coordinateSpace', () => {
       { id: 'c', data: {}, position: { x: 0, y: 0 }, parentId: 'p' },
     ]);
     await service.setNodePositions({ c: { x: 300, y: 200 } }, { coordinateSpace: 'absolute' });
+    await flushed();
     expect(store.nodeLookup.get('c')!.position).toEqual({ x: 200, y: 150 });
   });
 
   it('absolute: a top-level node is an identity', async () => {
     store.setNodes([{ id: 'n', data: {}, position: { x: 0, y: 0 } }]);
     await service.setNodePositions({ n: { x: 42, y: 17 } }, { coordinateSpace: 'absolute' });
+    await flushed();
     expect(store.nodeLookup.get('n')!.position).toEqual({ x: 42, y: 17 });
   });
 
@@ -1511,6 +1674,7 @@ describe('setNodePositions coordinateSpace', () => {
       { id: 'c', data: {}, position: { x: 0, y: 0 }, parentId: 'p' },
     ]);
     await service.setNodePositions({ c: { x: 1500, y: 1300 } }, { coordinateSpace: 'absolute' });
+    await flushed();
     expect(store.nodeLookup.get('c')!.position).toEqual({ x: 400, y: 200 });
   });
 
@@ -1520,12 +1684,14 @@ describe('setNodePositions coordinateSpace', () => {
       { id: 'c', data: {}, position: { x: 0, y: 0 }, parentId: 'p', width: 40, height: 20, origin: [1, 1] },
     ]);
     await service.setNodePositions({ c: { x: 300, y: 300 } }, { coordinateSpace: 'absolute' });
+    await flushed();
     expect(store.nodeLookup.get('c')!.position).toEqual({ x: 240, y: 220 });
   });
 
   it('absolute: a parented node whose parent is missing is used as-is (no throw)', async () => {
     store.setNodes([{ id: 'c', data: {}, position: { x: 0, y: 0 }, parentId: 'ghost' }]);
     await service.setNodePositions({ c: { x: 5, y: 5 } }, { coordinateSpace: 'absolute' });
+    await flushed();
     expect(store.nodeLookup.get('c')!.position).toEqual({ x: 5, y: 5 });
   });
 
@@ -1535,6 +1701,7 @@ describe('setNodePositions coordinateSpace', () => {
       { id: 'c', data: {}, position: { x: 0, y: 0 }, parentId: 'p' },
     ]);
     await service.setNodePositions({ c: { x: 7, y: 7 } });
+    await flushed();
     expect(store.nodeLookup.get('c')!.position).toEqual({ x: 7, y: 7 });
   });
 
@@ -1545,6 +1712,7 @@ describe('setNodePositions coordinateSpace', () => {
     ]);
     const tween = vi.spyOn(store, 'tweenNodePositions').mockResolvedValue();
     await service.setNodePositions({ c: { x: 300, y: 200 } }, { coordinateSpace: 'absolute', animate: { duration: 100 } });
+    await flushed();
     expect(tween).toHaveBeenCalledWith({ c: { x: 200, y: 150 } }, 100);
   });
 
@@ -1557,6 +1725,7 @@ describe('setNodePositions coordinateSpace', () => {
       { p: { x: 200, y: 100 }, c: { x: 250, y: 160 } },
       { coordinateSpace: 'absolute' },
     );
+    await flushed();
     expect(store.nodeLookup.get('p')!.position).toEqual({ x: 200, y: 100 });
     expect(store.nodeLookup.get('c')!.position).toEqual({ x: 50, y: 60 });
     expect(store.nodeLookup.get('c')!.internals.positionAbsolute).toEqual({ x: 250, y: 160 });
@@ -1571,6 +1740,7 @@ describe('setNodePositions coordinateSpace', () => {
       { p: { x: 500, y: 500 }, c: { x: 600, y: 580 } },
       { coordinateSpace: 'absolute' },
     );
+    await flushed();
     // relative = childAbs - parentNewAbs + dims*origin = (600-500+100, 580-500+40)
     expect(store.nodeLookup.get('c')!.position).toEqual({ x: 200, y: 120 });
   });
@@ -1585,6 +1755,7 @@ describe('setNodePositions coordinateSpace', () => {
       { g: { x: 1000, y: 1000 }, p: { x: 1100, y: 1100 }, c: { x: 1150, y: 1150 } },
       { coordinateSpace: 'absolute' },
     );
+    await flushed();
     expect(store.nodeLookup.get('g')!.position).toEqual({ x: 1000, y: 1000 });
     expect(store.nodeLookup.get('p')!.position).toEqual({ x: 100, y: 100 });
     expect(store.nodeLookup.get('c')!.position).toEqual({ x: 50, y: 50 });
@@ -1601,6 +1772,7 @@ describe('applyLayout coordinateSpace', () => {
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     service = TestBed.inject(NgFlowService);
   });
 
@@ -1611,6 +1783,7 @@ describe('applyLayout coordinateSpace', () => {
     ]);
     const layoutFn = vi.fn().mockReturnValue({ c: { x: 300, y: 200 } }); // absolute
     await service.applyLayout(layoutFn, { coordinateSpace: 'absolute' });
+    await flushed();
     expect(store.nodeLookup.get('c')!.position).toEqual({ x: 200, y: 150 });
   });
 
@@ -1618,6 +1791,7 @@ describe('applyLayout coordinateSpace', () => {
     store.setNodes([{ id: 'n', data: {}, position: { x: 0, y: 0 } }]);
     const layoutFn = vi.fn().mockReturnValue({ n: { x: 1, y: 1 } });
     await service.applyLayout(layoutFn, { coordinateSpace: 'absolute', direction: 'LR' } as never);
+    await flushed();
     const optsArg = layoutFn.mock.calls[0][2];
     expect(optsArg).toEqual({ direction: 'LR' });
   });
@@ -1633,6 +1807,7 @@ describe('sizeGroupToChildren', () => {
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     service = TestBed.inject(NgFlowService);
   });
 
@@ -1643,6 +1818,7 @@ describe('sizeGroupToChildren', () => {
       { id: 'c2', data: {}, position: { x: 60, y: 30 }, parentId: 'g', width: 40, height: 20 },
     ]);
     await service.sizeGroupToChildren('g', { padding: 10, headerHeight: 20 });
+    await flushed();
 
     const g = store.nodeLookup.get('g')!;
     expect(g.width).toBe(110);
@@ -1655,6 +1831,7 @@ describe('sizeGroupToChildren', () => {
   it('is a no-op for a group with no children', async () => {
     store.setNodes([{ id: 'g', data: {}, position: { x: 5, y: 5 }, width: 80, height: 80 }]);
     await service.sizeGroupToChildren('g', { padding: 10 });
+    await flushed();
     const g = store.nodeLookup.get('g')!;
     expect(g.position).toEqual({ x: 5, y: 5 });
     expect(g.width).toBe(80);
@@ -1669,6 +1846,7 @@ describe('sizeGroupToChildren', () => {
     ]);
     expect(store.nodeLookup.get('c')!.internals.positionAbsolute).toEqual({ x: 75, y: 65 });
     await service.sizeGroupToChildren('g', { padding: 10, headerHeight: 0 });
+    await flushed();
     expect(store.nodeLookup.get('c')!.internals.positionAbsolute).toEqual({ x: 75, y: 65 });
     const g = store.nodeLookup.get('g')!;
     expect(g.width).toBe(60);
@@ -1683,6 +1861,7 @@ describe('sizeGroupToChildren', () => {
       { id: 'c2', data: {}, position: { x: 60, y: 30 }, parentId: 'g', width: 40, height: 20 },
     ]);
     await service.sizeGroupToChildren('g', { padding: 10, headerHeight: 20 });
+    await flushed();
     // animate:false inside the method → final state is reached synchronously, children pinned
     expect(store.nodeLookup.get('c1')!.internals.positionAbsolute).toEqual({ x: 110, y: 110 });
     expect(store.nodeLookup.get('c2')!.internals.positionAbsolute).toEqual({ x: 160, y: 130 });
@@ -1746,27 +1925,30 @@ describe('sizeGroupToChildren', () => {
   // ── getCollapsedHiddenIds ─────────────────────────────────────────────
 
   describe('getCollapsedHiddenIds', () => {
-    it('returns [] when nothing is collapsed', () => {
+    it('returns [] when nothing is collapsed', async () => {
       service.setNodes([makeNode('g', { type: 'group' }), makeNode('a', { parentId: 'g' })]);
+      await flushed();
       expect(service.getCollapsedHiddenIds()).toEqual([]);
     });
 
-    it('returns the nesting-aware descendants of a collapsed group', () => {
+    it('returns the nesting-aware descendants of a collapsed group', async () => {
       service.setNodes([
         makeNode('g', { type: 'group', collapsed: true }),
         makeNode('a', { parentId: 'g' }),
         makeNode('b', { parentId: 'g' }),
         makeNode('c'),
       ]);
+      await flushed();
       expect(service.getCollapsedHiddenIds().sort()).toEqual(['a', 'b']);
     });
 
-    it('includes grandchildren (depth > 1) of a collapsed group', () => {
+    it('includes grandchildren (depth > 1) of a collapsed group', async () => {
       service.setNodes([
         makeNode('g', { type: 'group', collapsed: true }),
         makeNode('sub', { type: 'group', parentId: 'g' }),
         makeNode('leaf', { parentId: 'sub' }),
       ]);
+      await flushed();
       expect(service.getCollapsedHiddenIds().sort()).toEqual(['leaf', 'sub']);
     });
   });
@@ -1780,6 +1962,7 @@ describe('groupNodes', () => {
     TestBed.configureTestingModule({
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
+    seedUncontrolled(TestBed.inject(FlowStore));
     service = TestBed.inject(NgFlowService);
   });
 
@@ -1788,7 +1971,9 @@ describe('groupNodes', () => {
       makeNode('a', { position: { x: 100, y: 100 }, width: 50, height: 50 }),
       makeNode('b', { position: { x: 300, y: 200 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const gid = await service.groupNodes(['a', 'b'], { groupId: 'g', label: 'G' });
+    await flushed();
     expect(gid).toBe('g');
     const g = service.getNode('g');
     expect(g?.type).toBe('group');
@@ -1804,6 +1989,7 @@ describe('groupNodes', () => {
       makeNode('a', { position: { x: 100, y: 100 }, width: 50, height: 50 }),
       makeNode('g'),
     ]);
+    await flushed();
     await expect(service.groupNodes(['a'], { groupId: 'g' })).rejects.toThrow(/already exists/);
     expect(service.getNode('a')?.parentId).toBeUndefined();
     expect(service.getNodes()).toHaveLength(2);
@@ -1815,6 +2001,7 @@ describe('groupNodes', () => {
       makeNode('a', { position: { x: 100, y: 100 }, width: 50, height: 50 }),
       makeNode('b', { position: { x: 300, y: 200 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const before = {
       a: { ...store.nodeLookup.get('a')!.internals.positionAbsolute },
       b: { ...store.nodeLookup.get('b')!.internals.positionAbsolute },
@@ -1822,6 +2009,7 @@ describe('groupNodes', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     onTestFinished(() => warn.mockRestore());
     const gid = await service.groupNodes(['a', 'b']);
+    await flushed();
     expect(warn).not.toHaveBeenCalled();
     // the service appends the group after its members
     const ids = service.getNodes().map((n) => n.id);
@@ -1837,6 +2025,7 @@ describe('groupNodes', () => {
     // must carry its members, and they must stay in the group's parent lookup.
     const g = service.getNode(gid)!;
     service.updateNode(gid, { position: { x: g.position.x + 1000, y: g.position.y + 500 } });
+    await flushed();
     expect(warn).not.toHaveBeenCalled();
     expect(store.parentLookup.get(gid)?.has('a')).toBe(true);
     expect(store.parentLookup.get(gid)?.has('b')).toBe(true);
@@ -1853,6 +2042,7 @@ describe('setNodeGroup', () => {
     TestBed.configureTestingModule({
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
+    seedUncontrolled(TestBed.inject(FlowStore));
     service = TestBed.inject(NgFlowService);
   });
 
@@ -1861,7 +2051,9 @@ describe('setNodeGroup', () => {
       makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
       makeNode('a', { position: { x: 200, y: 200 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     await service.setNodeGroup('a', 'g');
+    await flushed();
     expect(service.getNode('a')?.parentId).toBe('g');
     expect(service.getAbsolutePosition('a')).toEqual({ x: 200, y: 200 });
   });
@@ -1871,8 +2063,10 @@ describe('setNodeGroup', () => {
       makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
       makeNode('a', { parentId: 'g', position: { x: 150, y: 150 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const before = service.getAbsolutePosition('a');
     await service.setNodeGroup('a', null);
+    await flushed();
     expect(service.getNode('a')?.parentId).toBeUndefined();
     expect(service.getAbsolutePosition('a')).toEqual(before);
   });
@@ -1886,10 +2080,12 @@ describe('setNodeGroup', () => {
       makeNode('h', { type: 'group', position: { x: 600, y: 50 }, width: 400, height: 400 }),
       makeNode('a', { parentId: 'g', extent: 'parent', position: { x: 150, y: 150 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const before = { ...store.nodeLookup.get('a')!.internals.positionAbsolute };
     const sets: unknown[][] = [];
     store.onNodesChange = (c) => sets.push(c.toArray());
     await service.setNodeGroup('a', null);
+    await flushed();
     const a = service.getNode('a')!;
     expect(a.parentId).toBeUndefined();
     expect(a.extent).toBeUndefined();
@@ -1902,7 +2098,9 @@ describe('setNodeGroup', () => {
     ]);
 
     service.updateNode('a', { parentId: 'g', extent: 'parent', position: { x: 10, y: 10 } });
+    await flushed();
     await service.setNodeGroup('a', 'h');
+    await flushed();
     expect(service.getNode('a')?.parentId).toBe('h');
     expect(service.getNode('a')?.extent).toBe('parent');
     expect(warn).not.toHaveBeenCalled();
@@ -1914,10 +2112,12 @@ describe('setNodeGroup', () => {
       makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
       makeNode('a', { position: { x: 200, y: 200 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const before = { ...store.nodeLookup.get('a')!.internals.positionAbsolute };
     const sets: unknown[][] = [];
     store.onNodesChange = (c) => sets.push(c.toArray());
     const done = service.setNodeGroup('a', 'g');
+    await flushed();
     // Applied before the promise settles: no animation or deferred step.
     expect(service.getNode('a')?.parentId).toBe('g');
     await expect(done).resolves.toBeUndefined();
@@ -1937,8 +2137,10 @@ describe('setNodeGroup', () => {
       makeNode('g', { type: 'group', position: { x: 300, y: 300 }, width: 400, height: 400 }),
       makeNode('a', { position: { x: 400, y: 400 }, width: 40, height: 20 }),
     ]);
+    await flushed();
     const before = { ...store.nodeLookup.get('a')!.internals.positionAbsolute };
     await service.setNodeGroup('a', 'g');
+    await flushed();
     expect(service.getNode('a')?.parentId).toBe('g');
     expect(store.nodeLookup.get('a')!.internals.positionAbsolute).toEqual(before);
   });
@@ -1948,6 +2150,7 @@ describe('setNodeGroup', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     onTestFinished(() => warn.mockRestore());
     service.setNodes([makeNode('a', { position: { x: 1, y: 2 }, width: 10, height: 10 })]);
+    await flushed();
     const sets: unknown[] = [];
     store.onNodesChange = (c) => sets.push(c);
     await expect(service.setNodeGroup('a', 'ghost')).resolves.toBeUndefined();
@@ -1966,13 +2169,15 @@ describe('getGroupBox', () => {
     TestBed.configureTestingModule({
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
+    seedUncontrolled(TestBed.inject(FlowStore));
     service = TestBed.inject(NgFlowService);
   });
 
-  it('returns the current absolute box of a group, null for unknown id', () => {
+  it('returns the current absolute box of a group, null for unknown id', async () => {
     service.setNodes([
       makeNode('g', { type: 'group', position: { x: 50, y: 60 }, width: 300, height: 200 }),
     ]);
+    await flushed();
     expect(service.getGroupBox('g')).toEqual({ x: 50, y: 60, width: 300, height: 200 });
     expect(service.getGroupBox('nope')).toBeNull();
   });
@@ -1988,6 +2193,7 @@ describe('dissolveGroup', () => {
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
     store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
     service = TestBed.inject(NgFlowService);
   });
 
@@ -1997,8 +2203,10 @@ describe('dissolveGroup', () => {
       makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
       makeNode('b', { parentId: 'g', position: { x: 150, y: 150 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const absA = service.getAbsolutePosition('a');
     const freed = await service.dissolveGroup('g');
+    await flushed();
     expect(freed.sort()).toEqual(['a', 'b']);
     expect(service.getNode('g')).toBeUndefined();
     expect(service.getNode('a')?.parentId).toBeUndefined();
@@ -2011,8 +2219,10 @@ describe('dissolveGroup', () => {
       makeNode('inner', { type: 'group', parentId: 'outer', position: { x: 40, y: 40 }, width: 300, height: 300 }),
       makeNode('a', { parentId: 'inner', position: { x: 20, y: 20 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const absA = service.getAbsolutePosition('a');
     const freed = await service.dissolveGroup('inner');
+    await flushed();
     expect(freed).toEqual(['a']);
     expect(service.getNode('inner')).toBeUndefined();
     expect(service.getNode('a')?.parentId).toBe('outer'); // lands in the grandparent
@@ -2024,8 +2234,10 @@ describe('dissolveGroup', () => {
       makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
       makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     store.onBeforeDelete = async () => false;
     const freed = await service.dissolveGroup('g');
+    await flushed();
     expect(freed).toEqual([]);
     expect(service.getNode('g')).toBeTruthy(); // group survives
     expect(service.getNode('a')?.parentId).toBe('g'); // child not detached
@@ -2037,7 +2249,9 @@ describe('dissolveGroup', () => {
       makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
       makeNode('x', { position: { x: 600, y: 0 } }),
     ]);
+    await flushed();
     service.setEdges([makeEdge('gx', 'g', 'x'), makeEdge('ax', 'a', 'x')]);
+    await flushed();
     const seen: { nodes: string[]; edges: string[]; parentOfA?: string } = { nodes: [], edges: [] };
     store.onBeforeDelete = async ({ nodes, edges }) => {
       seen.nodes = nodes.map((n) => n.id);
@@ -2058,9 +2272,11 @@ describe('dissolveGroup', () => {
       // Overflows the group on the right: drawn clamped at relative x = 150 (abs 200).
       makeNode('a', { parentId: 'g', extent: 'parent', position: { x: 180, y: 10 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const drawnBefore = { ...service.getInternalNode('a')!.internals.positionAbsolute };
     expect(drawnBefore.x).toBe(200); // precondition: the clamp applies in this setup
     await service.dissolveGroup('g');
+    await flushed();
     const a = service.getNode('a')!;
     expect(a.parentId).toBeUndefined();
     expect(a.extent).toBeUndefined();
@@ -2074,8 +2290,10 @@ describe('dissolveGroup', () => {
       makeNode('inner', { type: 'group', parentId: 'outer', position: { x: 40, y: 40 }, width: 300, height: 300 }),
       makeNode('a', { parentId: 'inner', extent: 'parent', position: { x: 20, y: 20 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const absA = service.getAbsolutePosition('a');
     await service.dissolveGroup('inner');
+    await flushed();
     expect(service.getNode('a')).toMatchObject({ parentId: 'outer', extent: 'parent' });
     expect(service.getAbsolutePosition('a')).toEqual(absA);
   });
@@ -2087,8 +2305,10 @@ describe('dissolveGroup', () => {
       makeNode('inner', { type: 'group', parentId: 'outer', position: { x: 200, y: 200 }, width: 200, height: 200 }),
       makeNode('a', { parentId: 'inner', extent: 'parent', position: { x: 150, y: 150 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     expect(service.getInternalNode('a')!.internals.positionAbsolute).toEqual({ x: 350, y: 350 }); // precondition
     await service.dissolveGroup('inner');
+    await flushed();
     const a = service.getNode('a')!;
     expect(a).toMatchObject({ parentId: 'outer', extent: 'parent', position: { x: 350, y: 350 } }); // raw write
     // Drawn position: clamped into outer (0..300 minus a's 50px size).
@@ -2104,6 +2324,7 @@ describe('dissolveGroup', () => {
       makeNode('g', { type: 'group', position: { x: 500, y: 500 }, width: 200, height: 200 }),
       makeNode('b', { parentId: 'g', position: { x: 30, y: 20 }, width: 40, height: 20 }),
     ]);
+    await flushed();
     const drawnA = { ...service.getInternalNode('a')!.internals.positionAbsolute };
     const drawnB = { ...service.getInternalNode('b')!.internals.positionAbsolute };
     expect(await service.dissolveGroup('inner')).toEqual(['a']);
@@ -2119,6 +2340,7 @@ describe('dissolveGroup', () => {
       makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 200, height: 200 }),
       makeNode('a', { parentId: 'g', extent: 'parent', position: { x: 180, y: 10 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     store.onBeforeDelete = async () => false;
     expect(await service.dissolveGroup('g')).toEqual([]);
     expect(service.getNode('g')).toBeTruthy();
@@ -2129,6 +2351,7 @@ describe('dissolveGroup', () => {
       makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
       makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     store.onBeforeDelete = async () => ({ nodes: [], edges: [] });
     expect(await service.dissolveGroup('g')).toEqual([]);
     expect(service.getNode('g')).toBeTruthy();
@@ -2140,6 +2363,7 @@ describe('dissolveGroup', () => {
       makeNode('g', { type: 'group', position: { x: 50, y: 50 }, width: 400, height: 400 }),
       makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     store.onBeforeDelete = () => Promise.reject(new Error('boom'));
     await expect(service.dissolveGroup('g')).rejects.toThrow('boom');
     expect(service.getNode('g')).toBeTruthy();
@@ -2151,6 +2375,7 @@ describe('dissolveGroup', () => {
       makeNode('g', { type: 'group', deletable: false, position: { x: 50, y: 50 }, width: 400, height: 400 }),
       makeNode('a', { parentId: 'g', position: { x: 100, y: 100 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     expect(await service.dissolveGroup('g')).toEqual([]);
     expect(service.getNode('g')).toBeTruthy();
     expect(service.getNode('a')).toMatchObject({ parentId: 'g', position: { x: 100, y: 100 } });
@@ -2162,7 +2387,9 @@ describe('dissolveGroup', () => {
       makeNode('inner', { type: 'group', parentId: 'g', position: { x: 40, y: 40 }, width: 300, height: 300 }),
       makeNode('a', { parentId: 'inner', position: { x: 20, y: 20 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     await service.dissolveGroup('g');
+    await flushed();
     expect(service.getNode('g')).toBeUndefined();
     expect(service.getNode('inner')).toBeTruthy();
     expect(service.getNode('inner')?.parentId).toBeUndefined();
@@ -2178,14 +2405,16 @@ describe('getNodesBounds', () => {
     TestBed.configureTestingModule({
       providers: [provideZonelessChangeDetection(), FlowStore, NgFlowService],
     });
+    seedUncontrolled(TestBed.inject(FlowStore));
     service = TestBed.inject(NgFlowService);
   });
 
-  it('uses absolute positions for sub-flow children', () => {
+  it('uses absolute positions for sub-flow children', async () => {
     service.setNodes([
       makeNode('p', { position: { x: 100, y: 100 } }),
       makeNode('c', { parentId: 'p', position: { x: 10, y: 10 }, width: 50, height: 50 }),
     ]);
+    await flushed();
     const bounds = service.getNodesBounds([service.getNode('c')!]);
     expect(bounds.x).toBe(110);
     expect(bounds.y).toBe(110);
