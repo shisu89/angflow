@@ -58,12 +58,10 @@ describe('initial dimensions flag reaches Angular consumers', () => {
     seedUncontrolled(store);
 
     captured = [];
-    // Middleware runs at the top of emitNodeChanges — the same batch a
-    // consumer receives on (nodesChange).
-    store.nodesChangeMiddleware.set('capture', (changes) => {
-      captured.push(...changes);
-      return changes;
-    });
+    // The same batch a consumer receives on (nodesChange).
+    store.onNodesChange = (changes) => {
+      captured.push(...changes.toArray());
+    };
 
     store.domNode.set(makeDom());
     store.setNodes([node('a')]);
@@ -85,7 +83,7 @@ describe('initial dimensions flag reaches Angular consumers', () => {
     expect(first).toHaveLength(1);
     expect(first[0]).toMatchObject({ initial: true });
 
-    // Emptying in place, NOT reassigning: the middleware closure registered in
+    // Emptying in place, NOT reassigning: the onNodesChange closure registered in
     // beforeEach pushes into whatever `captured` refers to, so a fresh array
     // would still be written to — but clearing in place keeps that obvious and
     // needs no re-registration.
@@ -140,3 +138,47 @@ describe('updateNodeInternals notifies edge consumers', () => {
   });
 });
 
+
+describe('updateNodeInternals keeps absolute positions correct', () => {
+  beforeEach(() => {
+    vi.stubGlobal(
+      'DOMMatrixReadOnly',
+      class {
+        m22 = 1;
+        constructor(_transform?: string) {}
+      },
+    );
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({ providers: [provideZonelessChangeDetection(), FlowStore] });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    document.body.innerHTML = '';
+  });
+
+  it("re-measuring a parent with nodeOrigin [0.5, 0.5] keeps its children's positionAbsolute correct", () => {
+    const store = TestBed.inject(FlowStore);
+    seedUncontrolled(store);
+    store.nodeOrigin.set([0.5, 0.5]);
+    store.domNode.set(makeDom());
+    store.setNodes([
+      { id: 'p', position: { x: 100, y: 100 }, data: {} },
+      { id: 'c', parentId: 'p', position: { x: 10, y: 10 }, data: {}, width: 20, height: 20 },
+    ]);
+    const measure = (w: number, h: number) =>
+      store.updateNodeInternals(
+        new Map<string, InternalNodeUpdate>([['p', { id: 'p', nodeElement: makeNodeEl(w, h) }]]),
+      );
+
+    // parent absolute = position − dims·origin; child absolute = parent absolute +
+    // (child position − child dims·origin) = parent absolute + (0, 0).
+    measure(200, 100);
+    expect(store.nodeLookup.get('p')!.internals.positionAbsolute).toEqual({ x: 0, y: 50 });
+    expect(store.nodeLookup.get('c')!.internals.positionAbsolute).toEqual({ x: 0, y: 50 });
+
+    measure(300, 100);
+    expect(store.nodeLookup.get('p')!.internals.positionAbsolute).toEqual({ x: -50, y: 50 });
+    expect(store.nodeLookup.get('c')!.internals.positionAbsolute).toEqual({ x: -50, y: 50 });
+  });
+});

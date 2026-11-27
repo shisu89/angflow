@@ -568,7 +568,7 @@ describe('NgFlowComponent (nodesChange)/(edgesChange) changesets', () => {
     return { fixture, inst, flow, host };
   }
 
-  it('a drag (position fast path) emits a NodeChangeset the host can applyTo', () => {
+  it('a drag emits a NodeChangeset the host can applyTo', () => {
     const { fixture, inst, host } = setup();
     inst.store.updateNodePositions(
       new Map([['a', { position: { x: 40, y: 30 }, internals: { positionAbsolute: { x: 40, y: 30 } }, measured: {} }]]),
@@ -639,5 +639,155 @@ describe('NgFlowComponent (nodesChange)/(edgesChange) changesets', () => {
       expect(edges[0].label).toBe('L');
       expect(edges[0].data).toEqual({ weight: 2 });
     }
+  });
+});
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const v of Object.values(value as Record<string, unknown>)) deepFreeze(v);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+@Component({
+  standalone: true,
+  imports: [NgFlowComponent],
+  template: `<ng-flow [nodes]="nodes()" (nodesChange)="nodes.set($event.applyTo(nodes()))" />`,
+})
+class ApplyingControlledHostComponent {
+  readonly seed: Node[] = deepFreeze([
+    { id: 'a', position: { x: 0, y: 0 }, data: { label: 'A' } },
+    { id: 'b', position: { x: 100, y: 100 }, data: { label: 'B' } },
+  ]);
+  readonly nodes = signal<Node[]>(this.seed);
+}
+
+describe('NgFlowComponent controlled host that applies (React 13)', () => {
+  beforeEach(() => {
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: false,
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [ApplyingControlledHostComponent],
+      providers: [provideZonelessChangeDetection()],
+    });
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('a selection reaches the store through the host re-bind, and the host nodes are never mutated', () => {
+    const fixture = TestBed.createComponent(ApplyingControlledHostComponent);
+    fixture.detectChanges();
+    const inst = fixture.debugElement.query(By.directive(NgFlowComponent)).componentInstance as NgFlowComponent;
+    const host = fixture.componentInstance;
+    const store = inst.store;
+    expect(store.hasDefaultNodes()).toBe(false);
+
+    store.addSelectedNodes(['a']);
+    // The host applied synchronously in its handler; the store has not yet.
+    expect(host.nodes().find((n) => n.id === 'a')!.selected).toBe(true);
+    expect(store.nodeLookup.get('a')!.selected).toBeFalsy();
+
+    fixture.detectChanges();
+    expect(store.nodes()).toBe(host.nodes());
+    expect(store.nodes().find((n) => n.id === 'a')!.selected).toBe(true);
+    expect(store.nodeLookup.get('a')!.selected).toBe(true);
+
+    store.updateNodePositions(
+      new Map([['b', { position: { x: 40, y: 30 }, internals: { positionAbsolute: { x: 40, y: 30 } }, measured: {} }]]),
+      true,
+    );
+    fixture.detectChanges();
+    expect(store.nodeLookup.get('b')!.position).toEqual({ x: 40, y: 30 });
+
+    // Frozen seed objects: any in-place write by the library would have thrown.
+    expect(host.seed.every((n) => Object.isFrozen(n) && Object.isFrozen(n.position))).toBe(true);
+    expect(host.seed[0].selected).toBeUndefined();
+    expect(host.seed[1].position).toEqual({ x: 100, y: 100 });
+  });
+});
+
+describe('NgFlowComponent [defaultNodes] timing', () => {
+  beforeEach(() => {
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: false,
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [NgFlowComponent],
+      providers: [provideZonelessChangeDetection()],
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('adopts [defaultNodes] (hasDefaultNodes true) before ngAfterViewInit', () => {
+    let atViewInit: { ids: string[]; hasDefaultNodes: boolean; hasDefaultEdges: boolean } | undefined;
+    const original = NgFlowComponent.prototype.ngAfterViewInit;
+    vi.spyOn(NgFlowComponent.prototype, 'ngAfterViewInit').mockImplementation(function (this: NgFlowComponent) {
+      atViewInit = {
+        ids: this.store.nodes().map((n) => n.id),
+        hasDefaultNodes: this.store.hasDefaultNodes(),
+        hasDefaultEdges: this.store.hasDefaultEdges(),
+      };
+      return original.call(this);
+    });
+    const fixture = TestBed.createComponent(NgFlowComponent);
+    setSignalInput(fixture.componentInstance, 'defaultNodes', [
+      { id: 'a', position: { x: 0, y: 0 }, data: {} },
+      { id: 'b', position: { x: 100, y: 100 }, data: {} },
+    ]);
+    fixture.detectChanges();
+
+    expect(atViewInit).toEqual({ ids: ['a', 'b'], hasDefaultNodes: true, hasDefaultEdges: false });
+  });
+
+  it('with [defaultNodes] and [nodes] both bound, [nodes] wins and changes still apply internally', () => {
+    const fixture = TestBed.createComponent(NgFlowComponent);
+    const inst = fixture.componentInstance;
+    const bound: Node[] = [{ id: 'n', position: { x: 0, y: 0 }, data: {} }];
+    setSignalInput(inst, 'defaultNodes', [{ id: 'd', position: { x: 0, y: 0 }, data: {} }]);
+    setSignalInput(inst, 'nodesModel', bound);
+    fixture.detectChanges();
+
+    expect(inst.store.nodes().map((n) => n.id)).toEqual(['n']);
+    expect(inst.store.nodeLookup.has('d')).toBe(false);
+    expect(inst.store.hasDefaultNodes()).toBe(true);
+
+    inst.store.addSelectedNodes(['n']);
+    expect(inst.store.nodeLookup.get('n')!.selected).toBe(true);
+  });
+
+  it('the initial [fitView] still drains for explicit-dimension defaults', async () => {
+    // Pre-measured defaults (as from a restored toObject()), so nodesInitialized
+    // is true on adoption and the queued fit resolves during setPanZoom().
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(800);
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(600);
+    const fixture = TestBed.createComponent(NgFlowComponent);
+    const inst = fixture.componentInstance;
+    setSignalInput(inst, 'fitView', true);
+    setSignalInput(inst, 'defaultNodes', [
+      { id: 'a', position: { x: 0, y: 0 }, measured: { width: 100, height: 50 }, data: {} },
+      { id: 'b', position: { x: 600, y: 400 }, measured: { width: 100, height: 50 }, data: {} },
+    ]);
+    fixture.detectChanges();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(inst.store.nodesInitialized()).toBe(true);
+    expect(inst.store.fitViewQueued()).toBe(false);
+    expect(inst.store.transform()).not.toEqual([0, 0, 1]);
   });
 });

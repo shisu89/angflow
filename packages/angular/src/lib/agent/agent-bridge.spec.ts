@@ -381,7 +381,7 @@ describe('AngflowAgentBridge', () => {
       expect(stateEvents.length).toBe(1);
     });
 
-    it('emits flow.state for a position-only change (drag fast-path)', async () => {
+    it('emits flow.state for a position-only change (drag)', async () => {
       const flow = newFlow();
       flow.setNodes([makeNode('a')]);
       await flushed();
@@ -391,7 +391,7 @@ describe('AngflowAgentBridge', () => {
 
       // Simulate what XYDrag does: emit a position-only NodeChange via the
       // store. Bypasses the bridge's update_node path so we exercise the
-      // FlowStore drag fast-path directly.
+      // FlowStore drag emit directly.
       const store = (flow as unknown as { store: { emitNodeChanges: (c: unknown[]) => void } }).store;
       store.emitNodeChanges([{ id: 'a', type: 'position', position: { x: 50, y: 50 }, dragging: true }]);
       await flushEffects();

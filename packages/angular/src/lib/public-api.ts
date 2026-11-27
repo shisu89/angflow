@@ -59,7 +59,6 @@ export { NODE_ID, EDGE_ID } from './services/tokens';
 export * from './types';
 
 // Utilities
-export { applyDimensionChanges } from './utils/changes';
 export type { DisplayEdge } from './graph/collapse';
 export { getGroupBounds } from './graph/group-bounds';
 export type { GroupBounds, GroupBoundsOptions } from './graph/group-bounds';

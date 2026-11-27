@@ -610,26 +610,20 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
       return;
     }
 
-    updateAbsolutePositions(this.nodeLookup, this.parentLookup, {
-      nodeOrigin: this.nodeOrigin(),
-      nodeExtent: this.nodeExtent(),
-      zIndexMode: this.zIndexMode(),
-    });
-
     if (this.fitViewQueued() && this.panZoom()) {
       this.resolveFitView();
       this.fitViewQueued.set(false);
       this.fitViewOptions.set(undefined);
     }
 
-    // Trigger reactivity by touching the nodes signal, and bump `version` so edge
-    // consumers (displayEdges) re-read handle bounds: a re-measure that only moves
-    // handles (no size change, so no nodesChange round-trip) must still re-route edges.
-    this.nodes.update((n) => [...n]);
+    // Internal measurements can change without changing the public nodes array
+    // (React's `nodesStore.setState({})`). Bump `version` so lookup consumers
+    // (visibleNodes, displayEdges) re-read `measured` and handle bounds: a
+    // re-measure that only moves handles (no size change) must still re-route edges.
     this.bumpVersion();
 
-    if (changes?.length > 0) {
-      this.emitNodeChanges(changes);
+    if (changes.length > 0) {
+      this.emitNodeChanges(changes as NodeChange<NodeType>[]);
     }
   }
 
@@ -643,7 +637,7 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
     if (dragging !== undefined) this.nodeDragging.set(dragging);
     const isDragging = dragging ?? false;
     const parentExpandChildren: ParentExpandChild[] = [];
-    const changes: NodeChange[] = [];
+    let changes: NodeChange<NodeType>[] = [];
     const conn = this.rawConnection();
 
     for (const [id, dragItem] of nodeDragItems) {
@@ -654,7 +648,7 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
       const node = this.nodeLookup.get(id);
       const expandParent = !!(node?.expandParent && node?.parentId && dragItem?.position);
 
-      const change: NodeChange = {
+      const change: NodeChange<NodeType> = {
         id,
         type: 'position',
         position: expandParent
@@ -693,10 +687,16 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
         this.parentLookup,
         this.nodeOrigin()
       );
-      changes.push(...parentExpandChanges);
+      changes.push(...(parentExpandChanges as NodeChange<NodeType>[]));
     }
 
-    this.emitNodeChanges(changes as NodeChange<NodeType>[]);
+    // Node middleware runs here (drag positions) and on the node queue only,
+    // as in React `store/index.ts:262-264`.
+    for (const middleware of this.nodesChangeMiddleware.values()) {
+      changes = middleware(changes);
+    }
+
+    this.emitNodeChanges(changes);
   }
 
   // ── Position tweening ───────────────────────────────────────────────────
@@ -767,7 +767,7 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
       const finished: string[] = [];
       for (const [id, entry] of this.positionTweens) {
         const { position, done } = sampleTween(entry, now);
-        changes.push({ id, type: 'position', position });
+        changes.push({ id, type: 'position', position: this.clampMoverPosition(id, position) });
         if (done) finished.push(id);
       }
       for (const id of finished) this.positionTweens.delete(id);
@@ -778,6 +778,42 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
       this.tweenRafId = this.positionTweens.size > 0 ? requestAnimationFrame(step) : null;
     };
     this.tweenRafId = requestAnimationFrame(step);
+  }
+
+  /**
+   * Emit plain `position` changes for angflow-only movers
+   * (`NgFlowService.setNodePositions` without animation), clamped as the tween
+   * clamps them. Unknown ids are skipped.
+   *
+   * @internal
+   */
+  emitMoverPositions(positions: Record<string, { x: number; y: number }>): void {
+    const changes: NodeChange<NodeType>[] = [];
+    for (const [id, position] of Object.entries(positions)) {
+      if (!this.nodeLookup.has(id)) continue;
+      changes.push({ id, type: 'position', position: this.clampMoverPosition(id, position) });
+    }
+    this.emitNodeChanges(changes);
+  }
+
+  /**
+   * Clamp a position written by an angflow-only mover (the tween,
+   * `emitMoverPositions`) to the node's effective extent. React has neither
+   * mover; pointer drags (XYDrag) and the arrow keys (`calculateNodePosition`)
+   * clamp on their own. Only a top-level, origin-`[0,0]`, childless node is
+   * clamped here; any other position is returned unchanged, and `adoptUserNodes`
+   * clamps its `positionAbsolute`. Against the default infinite extent this is a
+   * no-op.
+   */
+  private clampMoverPosition(id: string, pos: { x: number; y: number }): { x: number; y: number } {
+    const node = this.nodeLookup.get(id);
+    if (!node) return pos;
+    const origin = node.origin ?? this.nodeOrigin();
+    if (node.parentId || this.parentLookup.has(id) || origin[0] !== 0 || origin[1] !== 0) {
+      return pos;
+    }
+    const extent = isCoordinateExtent(node.extent) ? node.extent : this.nodeExtent();
+    return clampPosition(pos, extent, getNodeDimensions(node));
   }
 
   private settleTweenWaiters(): void {
@@ -805,167 +841,55 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
   }
 
   /**
-   * Apply and emit a node changeset.
+   * Emit a node changeset, applying it internally first when the flow is
+   * uncontrolled (`[defaultNodes]` bound, `hasDefaultNodes()`). A controlled
+   * flow only emits: the host applies the changeset and passes `[nodes]` back,
+   * or nothing changes. No middleware runs here (see `updateNodePositions` and
+   * the node queue), and user node objects are never mutated.
+   *
+   * Ported from React Flow `packages/react/src/store/index.ts:268-288`.
    *
    * @internal Store access is documented separately; use `NgFlowService` from app code.
-   * @param options.allowFastPath When `true` (default), an all-`'position'`
-   *   changeset is applied in place on the lookup and the user node objects
-   *   (drags, arrow keys, tweens, `setNodePositions`). Pass `false` to force the
-   *   immutable `applyTo` path, as `NgFlowService.updateNode` does: there the user
-   *   node may be the host's own `[nodes]` object, which must not be mutated.
    */
-  emitNodeChanges(changes: NodeChange<NodeType>[], { allowFastPath = true }: { allowFastPath?: boolean } = {}): void {
-    if (!changes?.length) return;
-
-    // Apply middleware pipeline
-    for (const middleware of this.nodesChangeMiddleware.values()) {
-      changes = middleware(changes);
-      if (!changes?.length) return;
+  emitNodeChanges(changes: NodeChange<NodeType>[]): void {
+    if (changes.length === 0) {
+      return;
     }
 
-    // Built once after the middleware: the same instance is applied (full path)
-    // and emitted (both paths). angflow applies before emitting, as React does,
-    // so clearing the changeset inside the handler cannot cancel it.
     const changeset = new NodeChangeset<NodeType>(changes);
-
-    // Fast path: if all changes are position-only, update nodeLookup in-place
-    // instead of rebuilding everything via setNodes
-    const allPosition = allowFastPath && changes.every(c => c.type === 'position');
-
-    if (allPosition) {
-      // Update user nodes array with new positions (cheap shallow copy)
-      const currentNodes = this.nodes();
-      const storeOrigin = this.nodeOrigin();
-      const storeExtent = this.nodeExtent();
-      let nodesChanged = false;
-      let needsAbsoluteRecompute = false;
-
-      for (const change of changes) {
-        if (change.type !== 'position') continue;
-        const internalNode = this.nodeLookup.get(change.id);
-        if (!internalNode) continue;
-
-        let mutated = false;
-
-        // Update internal node position in-place (fast)
-        if (change.position) {
-          // The verbatim `position = positionAbsolute = change.position`
-          // assignment is only correct for a top-level, origin-[0,0], childless
-          // node. It needs a full recompute when the moved node:
-          //   - is parented (its absolute depends on the parent chain), or
-          //   - is itself a parent (children's absolutes shift with it), or
-          //   - has a non-zero effective origin (absolute = position − dims·origin).
-          const origin = internalNode.origin ?? storeOrigin;
-          const isComplex =
-            !!internalNode.parentId ||
-            this.parentLookup.has(change.id) ||
-            origin[0] !== 0 ||
-            origin[1] !== 0;
-
-          let pos = change.position;
-          if (isComplex) {
-            needsAbsoluteRecompute = true;
-          } else {
-            // Top-level, origin-[0,0], childless node: clamp to the effective
-            // extent inline so non-drag movers (arrow keys, tweens,
-            // setNodePositions) respect [nodeExtent] / node.extent — XYDrag
-            // already clamps on pointer drags, but those paths never did.
-            // clampPosition against the default infinite extent is a no-op, so
-            // the common case is unaffected.
-            const extent = isCoordinateExtent(internalNode.extent) ? internalNode.extent : storeExtent;
-            pos = clampPosition(pos, extent, getNodeDimensions(internalNode));
-          }
-
-          // Assign fresh {x,y} copies per target so position, positionAbsolute
-          // and userNode.position are not aliased to one shared object (an
-          // in-place mutation of one would otherwise silently mutate the others).
-          internalNode.position = { x: pos.x, y: pos.y };
-          if (internalNode.internals) {
-            internalNode.internals.positionAbsolute = { x: pos.x, y: pos.y };
-          }
-          change.position = pos;
-          mutated = true;
-        }
-        if (change.dragging !== undefined) {
-          internalNode.dragging = change.dragging;
-          mutated = true;
-        }
-
-        // Mirror the mutation onto the user-facing node reference so that
-        // external consumers observing `nodes()` see consistent state.
-        const userNode = internalNode.internals?.userNode as
-          | Pick<NodeType, 'position' | 'dragging'>
-          | undefined;
-        if (userNode) {
-          if (change.position) {
-            userNode.position = { x: change.position.x, y: change.position.y };
-          }
-          if (change.dragging !== undefined) {
-            userNode.dragging = change.dragging;
-          }
-        }
-
-        if (mutated) {
-          nodesChanged = true;
-        }
-      }
-
-      // Recompute absolute positions when the verbatim assignment above is not
-      // sufficient (parented nodes, group/parent moves, or non-default origins).
-      // This walks the whole lookup, so it's gated to those runs — plain
-      // top-level, origin-[0,0], childless drags keep the O(changes) fast path.
-      if (needsAbsoluteRecompute) {
-        updateAbsolutePositions(this.nodeLookup, this.parentLookup, {
-          nodeOrigin: this.nodeOrigin(),
-          nodeExtent: this.nodeExtent(),
-          zIndexMode: this.zIndexMode(),
-        });
-      }
-
-      if (nodesChanged) {
-        // Bump version to trigger template re-render without full rebuild
-        this.bumpVersion();
-        // Re-emit the nodes signal so any downstream effect (e.g. the agent
-        // bridge watcher) that depends on `nodes()` observes the drag. Objects
-        // are mutated in place above so identity is preserved for templates;
-        // parented nodes are the exception (updateAbsolutePositions swaps a fresh
-        // lookup entry), but templates re-read the lookup so that churn is fine.
-        // We only swap the array reference.
-        this.nodes.set([...currentNodes]);
-      }
-    } else {
-      // Full path: apply all change types (add, remove, select, dimensions, etc.)
-      this.setNodes(changeset.applyTo(this.nodes()));
-    }
 
     if (this.debug()) {
       console.log('Angular Flow: queue node changes', changes);
+    }
+
+    if (this.hasDefaultNodes()) {
+      this.setNodes(changeset.applyTo(this.nodes()));
     }
 
     this.onNodesChange?.(changeset);
   }
 
   /**
-   * Apply and emit an edge changeset.
+   * Emit an edge changeset, applying it internally first when the flow is
+   * uncontrolled (`[defaultEdges]` bound, `hasDefaultEdges()`).
+   *
+   * Ported from React Flow `packages/react/src/store/index.ts:289-309`.
    *
    * @internal Store access is documented separately; use `NgFlowService` from app code.
    */
   emitEdgeChanges(changes: EdgeChange<EdgeType>[]): void {
-    if (!changes?.length) return;
-
-    // Apply middleware pipeline
-    for (const middleware of this.edgesChangeMiddleware.values()) {
-      changes = middleware(changes);
-      if (!changes?.length) return;
+    if (changes.length === 0) {
+      return;
     }
 
-    // Always apply changes internally for immediate visual feedback. The same
-    // changeset instance is applied and emitted.
     const changeset = new EdgeChangeset<EdgeType>(changes);
-    this.setEdges(changeset.applyTo(this.edges()));
 
     if (this.debug()) {
       console.log('Angular Flow: queue edge changes', changes);
+    }
+
+    if (this.hasDefaultEdges()) {
+      this.setEdges(changeset.applyTo(this.edges()));
     }
 
     this.onEdgesChange?.(changeset);
@@ -1292,6 +1216,8 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
 
     this.nodes.set([]);
     this.edges.set([]);
+    this.hasDefaultNodes.set(false);
+    this.hasDefaultEdges.set(false);
     this.transform.set([0, 0, 1]);
     this.nodesInitialized.set(false);
     this.fitViewQueued.set(false);

@@ -88,10 +88,21 @@ function viewportsEqual(a: Viewport, b: Viewport): boolean {
  * plugin components like `<ng-flow-background>`, `<ng-flow-controls>`, and
  * `<ng-flow-minimap>`.
  *
- * `nodes`, `edges`, and `viewport` are input-bound — for controlled mode, bind
- * `[nodes]` / `[edges]` and re-assign them from `(nodesChange)` / `(edgesChange)`
- * after applying the emitted changeset with `changes.applyTo(...)`. For
- * uncontrolled mode hand off initial state via `defaultNodes` / `defaultEdges`.
+ * **Controlled vs uncontrolled** (as React Flow 12+). Nodes and edges are
+ * decided independently:
+ * - **Controlled:** bind `[nodes]` / `[edges]`, and re-assign them from
+ *   `(nodesChange)` / `(edgesChange)` after applying the emitted changeset with
+ *   `changes.applyTo(...)`. angflow only emits; it applies nothing itself. A host
+ *   that does not apply the changes gets a **frozen** flow: drags, selection,
+ *   resizes, deletes and `NgFlowService` writes all emit, but nothing moves.
+ *   Measurement (`measured`, handle bounds) still updates internally.
+ * - **Uncontrolled:** bind `[defaultNodes]` / `[defaultEdges]`. angflow applies
+ *   every change internally before emitting it, and the outputs are
+ *   informational. Bind `[defaultNodes]="[]"` to drive an initially empty flow
+ *   through `NgFlowService` writes without a host array; with neither input bound
+ *   the store stays empty and those writes only emit.
+ * - **Both bound:** changes apply internally, and a new `[nodes]` identity still
+ *   overwrites the store.
  *
  * @example
  * ```html
@@ -286,8 +297,9 @@ export class NgFlowComponent<NodeType extends Node = Node, EdgeType extends Edge
   // ── Data (controlled-mode inputs; pair with the *Change outputs) ──────
 
   /**
-   * Nodes to render. Re-bind from `(nodesChange)` with `changes.applyTo(nodes)`
-   * to stay in sync.
+   * Nodes to render (controlled mode). Re-bind from `(nodesChange)` with
+   * `changes.applyTo(nodes)`: unless `[defaultNodes]` is also bound, angflow does
+   * not apply changes itself, so a host that doesn't re-bind freezes the flow.
    *
    * Defaults to `undefined` (not `[]`) so an unbound `[nodes]` is distinguishable
    * from an explicit empty array: the input-sync effect skips `undefined`, which
@@ -295,7 +307,11 @@ export class NgFlowComponent<NodeType extends Node = Node, EdgeType extends Edge
    */
   readonly nodesModel = input<NodeType[] | undefined>(undefined, { alias: 'nodes' });
 
-  /** Edges to render. Re-bind from `(edgesChange)` with `changes.applyTo(edges)` to stay in sync. */
+  /**
+   * Edges to render (controlled mode). Re-bind from `(edgesChange)` with
+   * `changes.applyTo(edges)`: unless `[defaultEdges]` is also bound, angflow does
+   * not apply changes itself.
+   */
   readonly edgesModel = input<EdgeType[] | undefined>(undefined, { alias: 'edges' });
 
   /** Controlled viewport ({ x, y, zoom }). Re-bind from (viewportChange) to keep it in sync; equal values are not re-applied. */
@@ -303,10 +319,21 @@ export class NgFlowComponent<NodeType extends Node = Node, EdgeType extends Edge
 
   // ── Data (input-only for uncontrolled mode) ───────────────────────────
 
-  /** Initial nodes for uncontrolled mode. Ignored when `[nodes]` is bound. */
+  /**
+   * Initial nodes; binding it makes the nodes **uncontrolled**: every node change
+   * is applied internally before it is emitted. Adopted once, at the first
+   * input-sync run (before the first render, as React's `initialState`); later
+   * changes to this input are ignored. If `[nodes]` is bound too, it overwrites
+   * these, but changes still apply internally. `[defaultNodes]="[]"` gives an
+   * empty flow you drive with `NgFlowService` writes.
+   */
   readonly defaultNodes = input<NodeType[]>();
 
-  /** Initial edges for uncontrolled mode. Ignored when `[edges]` is bound. */
+  /**
+   * Initial edges; binding it makes the edges **uncontrolled** (applied
+   * internally before emitting). Adopted once, with `defaultNodes`; a bound
+   * `[edges]` overwrites them.
+   */
   readonly defaultEdges = input<EdgeType[]>();
 
   /** Initial viewport for uncontrolled mode. Defaults to `{ x: 0, y: 0, zoom: 1 }`. */
@@ -599,15 +626,18 @@ export class NgFlowComponent<NodeType extends Node = Node, EdgeType extends Edge
   // ── Event outputs ─────────────────────────────────────────────────────
 
   /**
-   * Fires with a `NodeChangeset` whenever the internal node state changes. Apply
-   * with `changes.applyTo(nodes)`. angflow has already applied it internally, so
-   * clearing or editing the changeset in the handler does not cancel anything.
+   * Fires with a `NodeChangeset` for every node change (drag, select, measure,
+   * resize, delete, `NgFlowService` writes). The changeset is applied internally
+   * only when `[defaultNodes]` is bound, before this fires, so clearing or editing
+   * it in the handler cancels nothing. In a controlled flow you must apply it,
+   * `nodes = changes.applyTo(nodes)`, and re-bind `[nodes]`, or nothing changes.
    */
   readonly nodesChange = output<NodeChangeset<NodeType>>({ alias: 'nodesChange' });
 
   /**
-   * Fires with an `EdgeChangeset` whenever the internal edge state changes. Apply
-   * with `changes.applyTo(edges)`. Already applied internally, as for `nodesChange`.
+   * Fires with an `EdgeChangeset` for every edge change. Applied internally only
+   * when `[defaultEdges]` is bound; in a controlled flow you must apply it,
+   * `edges = changes.applyTo(edges)`, and re-bind `[edges]`, or nothing changes.
    */
   readonly edgesChange = output<EdgeChangeset<EdgeType>>({ alias: 'edgesChange' });
 
@@ -744,13 +774,24 @@ export class NgFlowComponent<NodeType extends Node = Node, EdgeType extends Edge
 
   private lastNodesRef: NodeType[] | null = null;
   private lastEdgesRef: EdgeType[] | null = null;
+  private defaultsAdopted = false;
 
   constructor() {
-    // Sync inputs → store via effects.
-    // Track last reference to avoid re-setting when the store already has the data
-    // (e.g. after emitNodeChanges internally calls setNodes, then the parent
-    //  re-applies the same changes via onNodesChange → [nodes] → this effect).
+    // Sync inputs → store via effects (React `StoreUpdater`).
+    // [defaultNodes] / [defaultEdges] are adopted once, at the first run of this
+    // effect, before the [nodes] branch: a bound [nodes] then overwrites them,
+    // while hasDefaultNodes() stays true. The edges effect below runs after this
+    // one, so a bound [edges] overwrites [defaultEdges] the same way.
+    // `lastNodesRef` skips a re-set when the input identity is unchanged.
     effect(() => {
+      if (!this.defaultsAdopted) {
+        this.defaultsAdopted = true;
+        untracked(() => {
+          const dn = this.defaultNodes();
+          const de = this.defaultEdges();
+          if (dn || de) this.store.setDefaultNodesAndEdges(dn, de);
+        });
+      }
       const nodes = this.nodesModel();
       if (nodes !== undefined && nodes !== this.lastNodesRef) {
         this.lastNodesRef = nodes;
@@ -983,13 +1024,6 @@ export class NgFlowComponent<NodeType extends Node = Node, EdgeType extends Edge
   }
 
   ngOnInit(): void {
-    // Handle uncontrolled mode
-    const defaultN = this.defaultNodes();
-    const defaultE = this.defaultEdges();
-    if (defaultN || defaultE) {
-      this.store.setDefaultNodesAndEdges(defaultN, defaultE);
-    }
-
     // Bridge store errors to the (error) output. Preserve the default handler
     // (ngDevWarn) so unbound consumers still see console warnings in dev mode.
     const previousOnError = this.store.onError();

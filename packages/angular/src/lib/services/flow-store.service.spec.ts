@@ -141,7 +141,7 @@ describe('FlowStore', () => {
     });
   });
 
-  // ── emitNodeChanges: fast-path vs full-path ────────────────────────
+  // ── emitNodeChanges ────────────────────────────────────────────────
 
   describe('emitNodeChanges', () => {
     let changeSpy: ReturnType<typeof vi.fn<(changes: NodeChangeset<Node>) => void>>;
@@ -153,25 +153,6 @@ describe('FlowStore', () => {
         makeNode('1', { position: { x: 0, y: 0 } }),
         makeNode('2', { position: { x: 100, y: 100 } }),
       ]);
-    });
-
-    it('fast-path: position-only changes update nodeLookup in-place without setNodes', () => {
-      const vBefore = store.version();
-
-      store.emitNodeChanges([
-        { id: '1', type: 'position', position: { x: 50, y: 60 }, dragging: true },
-      ]);
-
-      // nodeLookup updated in-place
-      const internal = store.nodeLookup.get('1');
-      expect(internal!.position).toEqual({ x: 50, y: 60 });
-      expect(internal!.dragging).toBe(true);
-
-      // userNode reference also updated
-      expect(internal!.internals!.userNode.position).toEqual({ x: 50, y: 60 });
-
-      // Only one version bump (not the double bump from setNodes→bumpVersion + emitNodeChanges→bumpVersion)
-      expect(store.version()).toBe(vBefore + 1);
     });
 
     it('full-path: non-position changes go through changeset.applyTo + setNodes', () => {
@@ -203,9 +184,13 @@ describe('FlowStore', () => {
       ]);
     });
 
-    it('fast path emits a NodeChangeset carrying the (post-middleware) changes', () => {
+    it('updateNodePositions emits a NodeChangeset carrying the (post-middleware) changes', () => {
       const change: NodeChange<Node> = { id: '1', type: 'position', position: { x: 5, y: 6 }, dragging: true };
-      store.emitNodeChanges([change]);
+      store.nodesChangeMiddleware.set('replace', () => [change]);
+      store.updateNodePositions(
+        new Map([['1', { position: { x: 50, y: 60 }, internals: { positionAbsolute: { x: 50, y: 60 } }, measured: {} }]]),
+        true,
+      );
       const emitted = changeSpy.mock.calls[0][0];
       expect(emitted).toBeInstanceOf(NodeChangeset);
       expect(emitted.toArray()).toEqual([change]);
@@ -226,17 +211,6 @@ describe('FlowStore', () => {
       }
     });
 
-    it('the fast path does not call applyTo', () => {
-      const applyTo = vi.spyOn(NodeChangeset.prototype, 'applyTo');
-      try {
-        store.emitNodeChanges([{ id: '1', type: 'position', position: { x: 1, y: 1 } }]);
-        expect(applyTo).not.toHaveBeenCalled();
-        expect(changeSpy.mock.calls[0][0]).toBeInstanceOf(NodeChangeset);
-      } finally {
-        applyTo.mockRestore();
-      }
-    });
-
     it('clearing the emitted changeset in the handler does not undo the internal apply', () => {
       changeSpy.mockImplementation((changes) => changes.clear());
       store.emitNodeChanges([{ id: '1', type: 'select', selected: true }]);
@@ -249,7 +223,10 @@ describe('FlowStore', () => {
         seen = changes;
         return changes;
       });
-      store.emitNodeChanges([{ id: '1', type: 'select', selected: true }]);
+      store.updateNodePositions(
+        new Map([['1', { position: { x: 1, y: 1 }, internals: { positionAbsolute: { x: 1, y: 1 } }, measured: {} }]]),
+        true,
+      );
       expect(Array.isArray(seen)).toBe(true);
     });
 
@@ -278,9 +255,9 @@ describe('FlowStore', () => {
     });
   });
 
-  // ── position fast-path: positionAbsolute consistency ──────────────────
+  // ── position changes: positionAbsolute consistency (adoptUserNodes) ────
 
-  describe('position fast-path keeps positionAbsolute consistent', () => {
+  describe('position changes keep positionAbsolute consistent', () => {
     it('moving a group updates its children’s positionAbsolute', () => {
       store.setNodes([
         makeNode('g', { position: { x: 100, y: 100 } }),
@@ -359,51 +336,58 @@ describe('FlowStore', () => {
     it('clamps a top-level move to a finite store nodeExtent (arrow-key/tween path)', () => {
       store.nodeExtent.set([[0, 0], [200, 200]]);
       store.setNodes([makeNode('n', { position: { x: 0, y: 0 }, width: 50, height: 50 })]);
-      // A non-drag mover pushes the node past the extent; the fast path must clamp
-      // (extent max minus node dimensions => 150,150).
+      // An angflow-only mover (setNodePositions) pushes the node past the extent;
+      // the mover clamps its position (extent max minus node dimensions => 150,150).
+      store.emitMoverPositions({ n: { x: 500, y: 500 } });
+      expect(store.nodeLookup.get('n')!.position).toEqual({ x: 150, y: 150 });
+      expect(store.nodeLookup.get('n')!.internals!.positionAbsolute).toEqual({ x: 150, y: 150 });
+
+      // A direct position change is not clamped (React), but adoptUserNodes clamps
+      // its positionAbsolute.
       store.emitNodeChanges([
         { id: 'n', type: 'position', position: { x: 500, y: 500 } },
       ]);
-      expect(store.nodeLookup.get('n')!.position).toEqual({ x: 150, y: 150 });
+      expect(store.nodeLookup.get('n')!.position).toEqual({ x: 500, y: 500 });
       expect(store.nodeLookup.get('n')!.internals!.positionAbsolute).toEqual({ x: 150, y: 150 });
     });
 
-    it('respects a per-node coordinate extent on the fast path', () => {
+    it('respects a per-node coordinate extent for mover positions', () => {
       store.setNodes([
         makeNode('n', { position: { x: 0, y: 0 }, width: 20, height: 20, extent: [[0, 0], [100, 100]] }),
       ]);
-      store.emitNodeChanges([{ id: 'n', type: 'position', position: { x: 999, y: 999 } }]);
+      store.emitMoverPositions({ n: { x: 999, y: 999 } });
       expect(store.nodeLookup.get('n')!.position).toEqual({ x: 80, y: 80 });
-    });
 
-    it('does not alias position, positionAbsolute and userNode.position to one object', () => {
-      store.setNodes([makeNode('n', { position: { x: 0, y: 0 } })]);
-      store.emitNodeChanges([{ id: 'n', type: 'position', position: { x: 10, y: 10 } }]);
-      const internal = store.nodeLookup.get('n')!;
-      expect(internal.position).not.toBe(internal.internals!.positionAbsolute);
-      // Mutating one must not bleed into the other.
-      internal.position.x = 999;
-      expect(internal.internals!.positionAbsolute.x).toBe(10);
+      store.emitNodeChanges([{ id: 'n', type: 'position', position: { x: 999, y: 999 } }]);
+      expect(store.nodeLookup.get('n')!.internals!.positionAbsolute).toEqual({ x: 80, y: 80 });
     });
   });
 
-  // ── Middleware pipeline ────────────────────────────────────────────────
+  // ── Middleware pipeline (React scope: drag positions and the node queue) ──
 
   describe('middleware pipeline', () => {
+    function dragItems(entries: Array<[string, { x: number; y: number }]>) {
+      return new Map(
+        entries.map(([id, position]) => [id, { position, internals: { positionAbsolute: position }, measured: {} }]),
+      );
+    }
+
     it('middleware can filter out specific change types', () => {
       const spy = vi.fn();
       store.onNodesChange = spy;
       store.setNodes([makeNode('1'), makeNode('2')]);
 
-      store.nodesChangeMiddleware.set('block-select', (changes) =>
-        changes.filter(c => c.type !== 'select')
+      store.nodesChangeMiddleware.set('block-2', (changes) =>
+        changes.filter(c => c.type !== 'position' || c.id !== '2')
       );
 
-      store.addSelectedNodes(['1']);
+      store.updateNodePositions(dragItems([['1', { x: 10, y: 10 }], ['2', { x: 20, y: 20 }]]), true);
 
-      // Middleware blocked all select changes, so callback should receive empty or no call
+      // The emitted (and applied) changeset is the middleware output.
       const allChanges = spy.mock.calls.flatMap(([c]) => (c as NodeChangeset<Node>).toArray());
-      expect(allChanges.filter((c) => c.type === 'select')).toHaveLength(0);
+      expect(allChanges.map((c) => c.id)).toEqual(['1']);
+      expect(store.nodeLookup.get('1')!.position).toEqual({ x: 10, y: 10 });
+      expect(store.nodeLookup.get('2')!.position).toEqual({ x: 0, y: 0 });
     });
 
     it('middleware can transform position values', () => {
@@ -427,12 +411,11 @@ describe('FlowStore', () => {
         })
       );
 
-      store.emitNodeChanges([
-        { id: '1', type: 'position', position: { x: 13, y: 27 } },
-      ]);
+      store.updateNodePositions(dragItems([['1', { x: 13, y: 27 }]]), true);
 
       const posChanges = (spy.mock.calls[0][0] as NodeChangeset<Node>).getByType('position');
       expect(posChanges[0].position).toEqual({ x: 10, y: 30 });
+      expect(store.nodeLookup.get('1')!.position).toEqual({ x: 10, y: 30 });
     });
 
     it('middleware returning empty array stops the pipeline', () => {
@@ -442,23 +425,57 @@ describe('FlowStore', () => {
 
       store.nodesChangeMiddleware.set('block-all', () => []);
 
-      store.emitNodeChanges([
-        { id: '1', type: 'position', position: { x: 50, y: 50 } },
-      ]);
+      store.updateNodePositions(dragItems([['1', { x: 50, y: 50 }]]), true);
 
       expect(spy).not.toHaveBeenCalled();
+      expect(store.nodeLookup.get('1')!.position).toEqual({ x: 0, y: 0 });
     });
 
-    it('edge middleware works the same way', () => {
+    it('middleware runs on the node queue flush', () => {
       const spy = vi.fn();
-      store.onEdgesChange = spy;
-      store.setNodes([makeNode('1'), makeNode('2')]);
-      store.setEdges([makeEdge('e1', '1', '2')]);
+      store.onNodesChange = spy;
+      store.setNodes([makeNode('1')]);
+      const seen: string[] = [];
+      store.nodesChangeMiddleware.set('probe', (changes) => {
+        seen.push(...changes.map((c) => c.type));
+        return changes.filter((c) => c.type !== 'add');
+      });
 
-      store.edgesChangeMiddleware.set('block', () => []);
-      store.addSelectedEdges(['e1']);
+      store.nodeQueue.push((nodes) => [...nodes, makeNode('2')]);
+      store.flushQueues();
 
+      expect(seen).toEqual(['add']);
+      // The middleware output is emitted (here: nothing), but `next` is applied (React).
       expect(spy).not.toHaveBeenCalled();
+      expect(store.nodes().map((n) => n.id)).toEqual(['1', '2']);
+    });
+
+    it('edge middleware runs on the controlled edge queue', () => {
+      const controlled = new FlowStore();
+      const spy = vi.fn<(changes: EdgeChangeset<Edge>) => void>();
+      controlled.onEdgesChange = spy;
+      controlled.setNodes([makeNode('1'), makeNode('2')]);
+      controlled.setEdges([makeEdge('e1', '1', '2')]);
+      const seen: string[] = [];
+      controlled.edgesChangeMiddleware.set('block', (changes) => {
+        seen.push(...changes.map((c) => c.type));
+        return [];
+      });
+
+      // Not on selection.
+      controlled.addSelectedEdges(['e1']);
+      expect(seen).toEqual([]);
+      expect(spy).toHaveBeenCalledOnce();
+      spy.mockClear();
+
+      controlled.edgeQueue.push((edges) => edges.filter((e) => e.id !== 'e1'));
+      controlled.flushQueues();
+
+      expect(seen).toEqual(['remove']);
+      // The controlled edge queue emits even an empty changeset (React quirk).
+      expect(spy).toHaveBeenCalledOnce();
+      expect(spy.mock.calls[0][0].toArray()).toEqual([]);
+      expect(controlled.edges().map((e) => e.id)).toEqual(['e1']);
     });
   });
 
@@ -783,18 +800,6 @@ describe('FlowStore', () => {
         position: { x: 50, y: 75 },
         dragging: true,
       }));
-    });
-
-    it('updates nodeLookup position in-place (fast path)', () => {
-      store.setNodes([makeNode('1', { position: { x: 0, y: 0 } })]);
-
-      const dragItems = new Map([
-        ['1', { position: { x: 77, y: 88 }, internals: { positionAbsolute: { x: 77, y: 88 } }, measured: { width: 150, height: 40 } }],
-      ]);
-
-      store.updateNodePositions(dragItems, true);
-
-      expect(store.nodeLookup.get('1')!.position).toEqual({ x: 77, y: 88 });
     });
 
     it('updates connection.from when dragging the fromNode while connection is in progress', () => {
@@ -1605,6 +1610,20 @@ describe('tweenNodePositions', () => {
     expect(store.nodeLookup.get('a')!.position.x).toBe(midX);
   });
 
+  it('clamps a top-level node to a finite nodeExtent each frame', async () => {
+    const store = new FlowStore();
+    seedUncontrolled(store);
+    store.nodeExtent.set([[0, 0], [200, 200]]);
+    store.setNodes([makeNode('a', { width: 50, height: 50 })]);
+    const seen: NodeChange[] = [];
+    store.onNodesChange = (changes) => seen.push(...changes.toArray());
+    const done = store.tweenNodePositions({ a: { x: 500, y: 500 } }, 100);
+    tick(100);
+    await done;
+    expect(store.nodeLookup.get('a')!.position).toEqual({ x: 150, y: 150 });
+    expect(seen.at(-1)).toEqual({ id: 'a', type: 'position', position: { x: 150, y: 150 } });
+  });
+
   it('skips nodes that are mid-drag (drag owns the position)', () => {
     const store = new FlowStore();
     seedUncontrolled(store);
@@ -1706,7 +1725,7 @@ describe('displayEdges reactivity on node drag', () => {
   });
 });
 
-describe('position fast-path absolute positions', () => {
+describe('position changes keep positionAbsolute consistent', () => {
   let store: FlowStore;
   beforeEach(() => {
     store = new FlowStore();
@@ -1738,8 +1757,15 @@ describe('selection does not mutate internal state (#6097)', () => {
     seedUncontrolled(store);
   });
 
+  // A controlled host that rejects select changes: it applies everything else.
+  // Middleware no longer sees selection (React scope), so the rejection lives in
+  // the host, which is where it lives in React too.
   function rejectSelect(): void {
-    store.nodesChangeMiddleware.set('reject', (c) => c.filter((x) => x.type !== 'select'));
+    store.hasDefaultNodes.set(false);
+    store.onNodesChange = (changes) => {
+      const kept = new NodeChangeset<Node>(changes.toArray().filter((x) => x.type !== 'select'));
+      store.setNodes(kept.applyTo(store.nodes()));
+    };
   }
 
   it('addSelectedNodes leaves the lookup node unselected when the change is rejected', () => {

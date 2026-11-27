@@ -308,9 +308,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
       }
     }
 
-    // Always the immutable full path: a position-only changeset would otherwise
-    // take the in-place fast path and mutate the host's own node object.
-    if (changes.length > 0) this.store.emitNodeChanges(changes, { allowFastPath: false });
+    if (changes.length > 0) this.store.emitNodeChanges(changes);
   }
 
   /**
@@ -631,12 +629,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
       return this.store.tweenNodePositions(valid, duration);
     }
 
-    const changes = Object.entries(valid).map(([id, position]) => ({
-      id,
-      type: 'position' as const,
-      position,
-    }));
-    this.store.emitNodeChanges(changes as NodeChange<NodeType>[]);
+    this.store.emitMoverPositions(valid);
     return Promise.resolve();
   }
 

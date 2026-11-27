@@ -12,7 +12,7 @@ import {
   type NodeLookup,
   type EdgeLookup,
 } from '@angflow/system';
-import { applyDimensionChanges, getElementsDiffChanges } from './changes';
+import { getElementsDiffChanges } from './changes';
 import type { Node, Edge } from '../types';
 
 // Array-in helpers over the upstream changeset API, so each case below reads as
@@ -23,9 +23,6 @@ function applyNodeList(list: NodeChange<Node>[], nodes: Node[]): Node[] {
 }
 function applyEdgeList(list: EdgeChange<Edge>[], edges: Edge[]): Edge[] {
   return applyEdgeChanges(edges, new EdgeChangeset<Edge>(list));
-}
-function dims(changes: NodeChange<Node>[]): NodeChangeset<Node> {
-  return new NodeChangeset<Node>(changes);
 }
 
 function makeNode(id: string, overrides: Partial<Node> = {}): Node {
@@ -240,114 +237,6 @@ describe('getSelectionChanges', () => {
     ]);
     const changes = getSelectionChanges(lookup, new Set(['1']));
     expect(changes).toHaveLength(0);
-  });
-});
-
-describe('applyDimensionChanges', () => {
-  it('writes measured from a dimensions change', () => {
-    const nodes = [makeNode('1')];
-    const result = applyDimensionChanges(
-      nodes,
-      dims([{ id: '1', type: 'dimensions', dimensions: { width: 220, height: 90 } }]),
-    );
-    expect(result[0].measured).toEqual({ width: 220, height: 90 });
-  });
-
-  it('ignores non-dimensions changes', () => {
-    const nodes = [makeNode('1', { measured: { width: 10, height: 10 } })];
-    const result = applyDimensionChanges(
-      nodes,
-      dims([
-        { id: '1', type: 'position', position: { x: 5, y: 5 } },
-        { id: '1', type: 'select', selected: true },
-      ]),
-    );
-    expect(result[0].measured).toEqual({ width: 10, height: 10 });
-    expect(result[0].position).toEqual({ x: 0, y: 0 });
-    expect(result[0].selected).toBeUndefined();
-  });
-
-  it('returns the SAME array reference when no dimensions change is present', () => {
-    const nodes = [makeNode('1')];
-    const result = applyDimensionChanges(
-      nodes,
-      dims([{ id: '1', type: 'position', position: { x: 1, y: 1 } }]),
-    );
-    expect(result).toBe(nodes);
-  });
-
-  it('returns the SAME array reference for an empty changeset', () => {
-    const nodes = [makeNode('1')];
-    expect(applyDimensionChanges(nodes, new NodeChangeset<Node>())).toBe(nodes);
-  });
-
-  it('returns the SAME array reference when every dimensions change targets an unknown id', () => {
-    const nodes = [makeNode('1')];
-    const result = applyDimensionChanges(
-      nodes,
-      dims([{ id: 'ghost', type: 'dimensions', dimensions: { width: 1, height: 1 } }]),
-    );
-    expect(result).toBe(nodes);
-  });
-
-  it('keeps untouched nodes by identity', () => {
-    const nodes = [makeNode('1'), makeNode('2')];
-    const result = applyDimensionChanges(
-      nodes,
-      dims([{ id: '2', type: 'dimensions', dimensions: { width: 5, height: 5 } }]),
-    );
-    expect(result).not.toBe(nodes);
-    expect(result[0]).toBe(nodes[0]);
-    expect(result[1]).not.toBe(nodes[1]);
-  });
-
-  it('last dimensions change for a node wins', () => {
-    const nodes = [makeNode('1')];
-    const result = applyDimensionChanges(
-      nodes,
-      dims([
-        { id: '1', type: 'dimensions', dimensions: { width: 10, height: 10 } },
-        { id: '1', type: 'position', position: { x: 3, y: 3 } },
-        { id: '1', type: 'dimensions', dimensions: { width: 40, height: 25 } },
-      ]),
-    );
-    expect(result[0].measured).toEqual({ width: 40, height: 25 });
-  });
-
-  it('writes only measured: ignores setAttributes and resizing', () => {
-    const nodes = [makeNode('1', { width: 50 })];
-    const result = applyDimensionChanges(
-      nodes,
-      dims([
-        { id: '1', type: 'dimensions', dimensions: { width: 200, height: 100 }, setAttributes: true, resizing: true },
-      ]),
-    );
-    expect(result[0].measured).toEqual({ width: 200, height: 100 });
-    expect(result[0].width).toBe(50);
-    expect(result[0].height).toBeUndefined();
-    expect(result[0].resizing).toBeUndefined();
-  });
-
-  it('skips unknown ids and applies the rest', () => {
-    const nodes = [makeNode('1'), makeNode('2')];
-    const result = applyDimensionChanges(
-      nodes,
-      dims([
-        { id: 'ghost', type: 'dimensions', dimensions: { width: 1, height: 1 } },
-        { id: '2', type: 'dimensions', dimensions: { width: 50, height: 30 } },
-      ]),
-    );
-    expect(result[0].measured).toBeUndefined();
-    expect(result[1].measured).toEqual({ width: 50, height: 30 });
-  });
-
-  it('does not mutate the input nodes', () => {
-    const nodes = [makeNode('1')];
-    applyDimensionChanges(
-      nodes,
-      dims([{ id: '1', type: 'dimensions', dimensions: { width: 7, height: 7 } }]),
-    );
-    expect(nodes[0].measured).toBeUndefined();
   });
 });
 

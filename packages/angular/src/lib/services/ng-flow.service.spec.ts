@@ -5,7 +5,7 @@ import { FlowStore } from './flow-store.service';
 import { NgFlowService } from './ng-flow.service';
 import { layoutNodes } from '../layout/layout-nodes';
 import type { Node, Edge } from '../types';
-import type { NodeChangeset, EdgeChangeset } from '@angflow/system';
+import type { NodeChangeset, EdgeChangeset, NodeChange, EdgeChange } from '@angflow/system';
 import { seedUncontrolled, flushed } from '../testing/flow-test-helpers';
 
 function makeNode(id: string, overrides: Partial<Node> = {}): Node {
@@ -161,21 +161,25 @@ describe('NgFlowService', () => {
       expect(store.edges().map((e) => e.id)).toEqual(['ac']);
     });
 
-    it('change middleware can intercept deleteElements removals', async () => {
-      // Register middleware that filters out all remove changes → nothing deleted
-      service.onNodesChangeMiddleware('block-remove', (changes) =>
+    it('middleware does not see deleteElements removals (React scope)', async () => {
+      // Middleware runs only on drag positions and the queues, as in React, so
+      // a remove-filtering middleware cannot veto deleteElements (use onBeforeDelete).
+      const nodeMw = vi.fn((changes: NodeChange<Node>[]) =>
         changes.filter((c) => c.type !== 'remove'),
       );
-      service.onEdgesChangeMiddleware('block-remove', (changes) =>
+      const edgeMw = vi.fn((changes: EdgeChange<Edge>[]) =>
         changes.filter((c) => c.type !== 'remove'),
       );
+      service.onNodesChangeMiddleware('block-remove', nodeMw);
+      service.onEdgesChangeMiddleware('block-remove', edgeMw);
 
       await service.deleteElements({ nodes: [{ id: 'b' } as Node] });
       await flushed();
 
-      // Middleware blocked the remove changes, so nodes and edges are unchanged
-      expect(store.nodes().map((n) => n.id).sort()).toEqual(['a', 'b', 'c']);
-      expect(store.edges().map((e) => e.id).sort()).toEqual(['ab', 'ac', 'bc']);
+      expect(nodeMw).not.toHaveBeenCalled();
+      expect(edgeMw).not.toHaveBeenCalled();
+      expect(store.nodes().map((n) => n.id).sort()).toEqual(['a', 'c']);
+      expect(store.edges().map((e) => e.id).sort()).toEqual(['ac']);
     });
   });
 
@@ -1116,17 +1120,21 @@ describe('NgFlowService', () => {
       const spy = vi.fn();
       store.onNodesChange = spy;
 
-      // Block all changes
+      // Block all changes (middleware runs on drag positions, as in React)
       const unregister = service.onNodesChangeMiddleware('blocker', () => []);
+      const drag = (id: string) =>
+        store.updateNodePositions(
+          new Map([[id, { position: { x: 5, y: 5 }, internals: { positionAbsolute: { x: 5, y: 5 } }, measured: {} }]]),
+          true,
+        );
 
-      store.addSelectedNodes(['1']);
+      drag('1');
       expect(spy).not.toHaveBeenCalled();
-      // Note: addSelectedNodes mutates nodeLookup BEFORE middleware runs
-      // (a known quirk of getSelectionChanges with mutateItem=true),
-      // so we test unregister with a fresh node ID
+      expect(store.nodeLookup.get('1')!.position).toEqual({ x: 0, y: 0 });
       unregister();
-      store.addSelectedNodes(['2']);
+      drag('2');
       expect(spy).toHaveBeenCalled();
+      expect(store.nodeLookup.get('2')!.position).toEqual({ x: 5, y: 5 });
     });
 
     it('multiple middleware run in registration order', async () => {
@@ -1143,7 +1151,10 @@ describe('NgFlowService', () => {
         return changes;
       });
 
-      store.addSelectedNodes(['1']);
+      store.updateNodePositions(
+        new Map([['1', { position: { x: 5, y: 5 }, internals: { positionAbsolute: { x: 5, y: 5 } }, measured: {} }]]),
+        true,
+      );
       expect(order).toEqual(['first', 'second']);
     });
   });
@@ -1357,6 +1368,17 @@ describe('setNodePositions / applyLayout', () => {
     await flushed();
     expect(store.nodeLookup.get('a')!.position).toEqual({ x: 10, y: 20 });
     expect(store.nodeLookup.get('b')!.position).toEqual({ x: 30, y: 40 });
+  });
+
+  it('setNodePositions clamps a top-level node to a finite nodeExtent', async () => {
+    store.nodeExtent.set([[0, 0], [200, 200]]);
+    store.setNodes([{ id: 'a', data: {}, position: { x: 0, y: 0 }, width: 50, height: 50 }]);
+    const seen: NodeChangeset<Node>[] = [];
+    store.onNodesChange = (changes) => seen.push(changes);
+    await service.setNodePositions({ a: { x: 500, y: 500 } });
+    await flushed();
+    expect(seen.map((c) => c.toArray())).toEqual([[{ id: 'a', type: 'position', position: { x: 150, y: 150 } }]]);
+    expect(store.nodeLookup.get('a')!.position).toEqual({ x: 150, y: 150 });
   });
 
   it('setNodePositions skips unknown ids without throwing', async () => {
