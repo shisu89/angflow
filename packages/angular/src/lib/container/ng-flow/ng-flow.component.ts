@@ -748,7 +748,7 @@ export class NgFlowComponent<NodeType extends Node = Node, EdgeType extends Edge
   constructor() {
     // Sync inputs → store via effects.
     // Track last reference to avoid re-setting when the store already has the data
-    // (e.g. after triggerNodeChanges internally calls setNodes, then the parent
+    // (e.g. after emitNodeChanges internally calls setNodes, then the parent
     //  re-applies the same changes via onNodesChange → [nodes] → this effect).
     effect(() => {
       const nodes = this.nodesModel();

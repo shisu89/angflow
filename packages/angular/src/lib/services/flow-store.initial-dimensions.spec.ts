@@ -56,7 +56,7 @@ describe('initial dimensions flag reaches Angular consumers', () => {
     store = TestBed.inject(FlowStore);
 
     captured = [];
-    // Middleware runs at the top of triggerNodeChanges — the same batch a
+    // Middleware runs at the top of emitNodeChanges — the same batch a
     // consumer receives on (nodesChange).
     store.nodesChangeMiddleware.set('capture', (changes) => {
       captured.push(...changes);

@@ -788,7 +788,7 @@ describe('NgFlowService', () => {
 
       const sig = service.selectNodesData(['a']);
       const first = sig();
-      store.triggerNodeChanges([{ id: 'a', type: 'position', position: { x: 5, y: 5 } }]);
+      store.emitNodeChanges([{ id: 'a', type: 'position', position: { x: 5, y: 5 } }]);
 
       expect(sig()).toBe(first);
     });
@@ -834,7 +834,7 @@ describe('NgFlowService', () => {
 
       service.updateNode('a', { position: { x: 5, y: 5 } });
       expect(a()).toBe(store.nodes()[0]);
-      store.triggerNodeChanges([{ id: 'a', type: 'position', position: { x: 9, y: 9 } }]);
+      store.emitNodeChanges([{ id: 'a', type: 'position', position: { x: 9, y: 9 } }]);
       expect(a()).toBe(store.nodes()[0]);
       expect(a()?.position).toEqual({ x: 9, y: 9 });
 
@@ -910,7 +910,7 @@ describe('NgFlowService', () => {
       service.setNodes([makeNode('a'), makeNode('b')]);
       const probe = countNotifications(service.selectInternalNode('a'));
       const before = probe.count();
-      store.triggerNodeChanges([{ id: 'b', type: 'position', position: { x: 9, y: 9 } }]);
+      store.emitNodeChanges([{ id: 'b', type: 'position', position: { x: 9, y: 9 } }]);
       TestBed.flushEffects();
       expect(probe.count()).toBe(before);
       probe.stop();
@@ -933,11 +933,11 @@ describe('NgFlowService', () => {
       const c4 = probe(service.selectInternalNodes(['a']));
       const base = [c1(), c2(), c3(), c4()];
 
-      store.triggerNodeChanges([{ id: 'b', type: 'position', position: { x: 3, y: 3 } }]);
+      store.emitNodeChanges([{ id: 'b', type: 'position', position: { x: 3, y: 3 } }]);
       TestBed.flushEffects();
       expect([c1(), c2(), c3(), c4()]).toEqual([base[0], base[1], base[2] + 1, base[3]]);
 
-      store.triggerNodeChanges([{ id: 'a', type: 'position', position: { x: 7, y: 7 } }]);
+      store.emitNodeChanges([{ id: 'a', type: 'position', position: { x: 7, y: 7 } }]);
       TestBed.flushEffects();
       expect([c1(), c2(), c3(), c4()]).toEqual([base[0] + 1, base[1] + 1, base[2] + 2, base[3] + 1]);
       expect(service.selectNode('a')()?.position).toEqual({ x: 7, y: 7 });
@@ -949,7 +949,7 @@ describe('NgFlowService', () => {
       const c2 = probe(service.selectInternalNode('a'));
       const c3 = probe(service.selectInternalNodes(['a', 'b']));
       const base = [c1(), c2(), c3()];
-      store.triggerNodeChanges([{ id: 'a', type: 'position', dragging: true }]);
+      store.emitNodeChanges([{ id: 'a', type: 'position', dragging: true }]);
       TestBed.flushEffects();
       expect([c1(), c2(), c3()]).toEqual(base.map(v => v + 1));
     });
@@ -967,7 +967,7 @@ describe('NgFlowService', () => {
       TestBed.runInInjectionContext(() => effect(() => { sig(); n++; }));
       TestBed.flushEffects();
       const before = n;
-      store.triggerNodeChanges([{ id: 'c', type: 'position', position: { x: 9, y: 9 } }]);
+      store.emitNodeChanges([{ id: 'c', type: 'position', position: { x: 9, y: 9 } }]);
       TestBed.flushEffects();
       expect(n).toBe(before);
     });

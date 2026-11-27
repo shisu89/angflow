@@ -297,14 +297,14 @@ export class NodeResizerComponent implements AfterViewInit, OnDestroy {
           }
 
           if (nodeChanges.length > 0) {
-            this.store.triggerNodeChanges(nodeChanges);
+            this.store.emitNodeChanges(nodeChanges);
           }
           // NB: do NOT emit (resize) here. XYResizer also invokes onResize every
           // frame, which is where the output is emitted (or the onResize cb runs).
           // Emitting here too double-fired the output with a second payload shape.
         },
         onEnd: (change: Required<XYResizerChange>) => {
-          this.store.triggerNodeChanges([
+          this.store.emitNodeChanges([
             {
               id: resolvedNodeId,
               type: 'dimensions',

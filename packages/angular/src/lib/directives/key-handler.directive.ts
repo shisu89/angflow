@@ -184,8 +184,8 @@ export class KeyHandlerDirective implements OnInit, OnDestroy {
       .filter((e) => e.selectable !== false)
       .map((e) => selectionChange(e.id, true));
 
-    this.store.triggerNodeChanges(nodeChanges);
-    this.store.triggerEdgeChanges(edgeChanges);
+    this.store.emitNodeChanges(nodeChanges);
+    this.store.emitEdgeChanges(edgeChanges);
   }
 
   private static readonly arrowDirections: Record<string, XYPosition> = {
@@ -231,7 +231,7 @@ export class KeyHandlerDirective implements OnInit, OnDestroy {
       changes.push({ ...positionChange(node.id, position), positionAbsolute });
       if (node.id === focusedId) focusedAbsolute = positionAbsolute;
     }
-    this.store.triggerNodeChanges(changes);
+    this.store.emitNodeChanges(changes);
 
     if (focusedAbsolute) {
       this.store.ariaLiveMessage.set(

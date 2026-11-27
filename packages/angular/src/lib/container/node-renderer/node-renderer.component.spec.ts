@@ -343,7 +343,7 @@ describe('getNodeInputs cache keying (per-node, not global version)', () => {
       { id: 'n2', position: { x: 100, y: 0 }, data: {}, type: 'legacy' },
     ]);
     const before = component.getNodeInputs(store.nodeLookup.get('n1')!);
-    store.triggerNodeChanges([
+    store.emitNodeChanges([
       { id: 'n2', type: 'position', position: { x: 150, y: 50 }, dragging: true },
     ] as never);
     expect(component.getNodeInputs(store.nodeLookup.get('n1')!)).toBe(before);
@@ -352,7 +352,7 @@ describe('getNodeInputs cache keying (per-node, not global version)', () => {
   it('REGRESSION: moving the node itself rebuilds its inputs', () => {
     store.setNodes([{ id: 'n1', position: { x: 0, y: 0 }, data: {}, type: 'legacy' }]);
     const before = component.getNodeInputs(store.nodeLookup.get('n1')!);
-    store.triggerNodeChanges([
+    store.emitNodeChanges([
       { id: 'n1', type: 'position', position: { x: 30, y: 40 }, dragging: true },
     ] as never);
     expect(component.getNodeInputs(store.nodeLookup.get('n1')!)).not.toBe(before);
@@ -562,7 +562,7 @@ describe('getNodeInputs short-circuit (zero-input components)', () => {
     const before = component.getNodeInputs(store.nodeLookup.get('n1')!);
     // A position change bumps the cache key -> recompute path, but the
     // short-circuit returns the shared frozen object, so identity is stable.
-    store.triggerNodeChanges([
+    store.emitNodeChanges([
       { id: 'n1', type: 'position', position: { x: 30, y: 40 }, dragging: true },
     ] as never);
     const after = component.getNodeInputs(store.nodeLookup.get('n1')!);

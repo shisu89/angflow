@@ -55,6 +55,8 @@ import {
 import type { Node, Edge, OnBeforeDelete } from '../types';
 import type { NodeTemplateSpec } from '../types/node-template';
 import { ngDevWarn } from '../utils/dev-warn';
+import { getElementsDiffChanges } from '../utils/changes';
+import { UpdateQueue, type QueueItem } from './update-queue';
 
 /**
  * Animation options accepted by the viewport helpers (zoomIn/zoomOut/zoomTo/
@@ -360,6 +362,76 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
   readonly nodesChangeMiddleware = new Map<string, (changes: NodeChange<NodeType>[]) => NodeChange<NodeType>[]>();
   readonly edgesChangeMiddleware = new Map<string, (changes: EdgeChange<EdgeType>[]) => EdgeChange<EdgeType>[]>();
 
+  // ── Batch queues (React BatchProvider) ─────────────────────────────
+  /** @internal Queued node writes (React BatchProvider `nodeQueue`), flushed on a microtask. */
+  readonly nodeQueue = new UpdateQueue<NodeType>((items) => this.runNodeQueue(items));
+  /** @internal Queued edge writes (React BatchProvider `edgeQueue`), flushed on a microtask. */
+  readonly edgeQueue = new UpdateQueue<EdgeType>((items) => this.runEdgeQueue(items));
+
+  /** @internal Flushes the node queue, then the edge queue, synchronously. */
+  flushQueues(): void {
+    this.nodeQueue.flush();
+    this.edgeQueue.flush();
+  }
+
+  /**
+   * Ported from React Flow `packages/react/src/components/BatchProvider/index.tsx:28-70`.
+   * Folds the queued items, diffs the result against the lookup, runs the node
+   * middleware on the diff, applies `next` (not the middleware output) when the
+   * flow is uncontrolled, and emits the diff when it isn't empty.
+   */
+  private runNodeQueue(queueItems: QueueItem<NodeType>[]): void {
+    let next = this.nodes();
+    for (const payload of queueItems) {
+      next = typeof payload === 'function' ? payload(next) : payload;
+    }
+
+    let changes = getElementsDiffChanges({ items: next, lookup: this.nodeLookup });
+
+    for (const middleware of this.nodesChangeMiddleware.values()) {
+      changes = middleware(changes);
+    }
+
+    if (this.hasDefaultNodes()) {
+      this.setNodes(next);
+    }
+
+    // Only fire onNodesChange if there are changes to the nodes.
+    if (changes.length > 0) {
+      this.onNodesChange?.(new NodeChangeset<NodeType>(changes));
+    } else if (this.fitViewQueued() && typeof requestAnimationFrame === 'function') {
+      // No changes, but a queued fitView still needs a setNodes to drain it.
+      requestAnimationFrame(() => {
+        if (this.fitViewQueued()) {
+          this.setNodes(this.nodes());
+        }
+      });
+    }
+  }
+
+  /**
+   * Ported from React Flow `packages/react/src/components/BatchProvider/index.tsx:74-92`.
+   * Uncontrolled: applies `next` and emits nothing. Controlled: emits the diff even
+   * when it is empty (a React quirk kept verbatim). Deviation: the edge middleware
+   * runs on the controlled diff; React registers edge middleware but never calls it.
+   */
+  private runEdgeQueue(queueItems: QueueItem<EdgeType>[]): void {
+    let next = this.edges();
+    for (const payload of queueItems) {
+      next = typeof payload === 'function' ? payload(next) : payload;
+    }
+
+    if (this.hasDefaultEdges()) {
+      this.setEdges(next);
+    } else if (this.onEdgesChange) {
+      let changes = getElementsDiffChanges({ items: next, lookup: this.edgeLookup });
+      for (const middleware of this.edgesChangeMiddleware.values()) {
+        changes = middleware(changes);
+      }
+      this.onEdgesChange(new EdgeChangeset<EdgeType>(changes));
+    }
+  }
+
   // ── Mutable lookup maps (not deeply reactive, updated imperatively) ───
 
   readonly nodeLookup: NodeLookup<InternalNodeBase<NodeType>> = new Map();
@@ -557,7 +629,7 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
     this.bumpVersion();
 
     if (changes?.length > 0) {
-      this.triggerNodeChanges(changes);
+      this.emitNodeChanges(changes);
     }
   }
 
@@ -624,12 +696,12 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
       changes.push(...parentExpandChanges);
     }
 
-    this.triggerNodeChanges(changes as NodeChange<NodeType>[]);
+    this.emitNodeChanges(changes as NodeChange<NodeType>[]);
   }
 
   // ── Position tweening ───────────────────────────────────────────────────
   // One shared rAF loop interpolates every active tween and pushes plain
-  // position changes through triggerNodeChanges, so nodes AND edges re-render
+  // position changes through emitNodeChanges, so nodes AND edges re-render
   // together each frame (edges read store positions — CSS transforms would
   // detach them). Zoneless-safe: the rAF callback only writes signals.
 
@@ -642,7 +714,7 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
    * Animate the given nodes from their current positions to `positions` over
    * `duration` ms. Positions are in `node.position` space — parent-relative
    * for nodes with `parentId`, absolute for top-level nodes. This matches the
-   * space that `triggerNodeChanges` writes, keeping from/to/emitted coherent.
+   * space that `emitNodeChanges` writes, keeping from/to/emitted coherent.
    * Unknown ids and zero-distance moves are skipped. Resolves when every
    * requested node has finished (or had its tween cancelled by a drag /
    * retarget).
@@ -658,7 +730,7 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
       // (Symmetric with updateNodePositions cancelling tweens on drag.)
       if (node.dragging) continue;
       // Tween in node.position space (parent-relative for child nodes): this is
-      // the space triggerNodeChanges writes, so from/to/emitted stay coherent.
+      // the space emitNodeChanges writes, so from/to/emitted stay coherent.
       const current = node.position;
       const from = { x: current.x, y: current.y };
       if (from.x === to.x && from.y === to.y) {
@@ -700,7 +772,7 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
       }
       for (const id of finished) this.positionTweens.delete(id);
       if (changes.length > 0) {
-        this.triggerNodeChanges(changes as NodeChange<NodeType>[]);
+        this.emitNodeChanges(changes as NodeChange<NodeType>[]);
       }
       this.settleTweenWaiters();
       this.tweenRafId = this.positionTweens.size > 0 ? requestAnimationFrame(step) : null;
@@ -720,6 +792,8 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
   }
 
   ngOnDestroy(): void {
+    this.nodeQueue.clear();
+    this.edgeQueue.clear();
     this.tweenDestroyed = true;
     if (this.tweenRafId !== null) {
       cancelAnimationFrame(this.tweenRafId);
@@ -733,13 +807,14 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
   /**
    * Apply and emit a node changeset.
    *
+   * @internal Store access is documented separately; use `NgFlowService` from app code.
    * @param options.allowFastPath When `true` (default), an all-`'position'`
    *   changeset is applied in place on the lookup and the user node objects
    *   (drags, arrow keys, tweens, `setNodePositions`). Pass `false` to force the
    *   immutable `applyTo` path, as `NgFlowService.updateNode` does: there the user
    *   node may be the host's own `[nodes]` object, which must not be mutated.
    */
-  triggerNodeChanges(changes: NodeChange<NodeType>[], { allowFastPath = true }: { allowFastPath?: boolean } = {}): void {
+  emitNodeChanges(changes: NodeChange<NodeType>[], { allowFastPath = true }: { allowFastPath?: boolean } = {}): void {
     if (!changes?.length) return;
 
     // Apply middleware pipeline
@@ -864,13 +939,18 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
     }
 
     if (this.debug()) {
-      console.log('Angular Flow: trigger node changes', changes);
+      console.log('Angular Flow: queue node changes', changes);
     }
 
     this.onNodesChange?.(changeset);
   }
 
-  triggerEdgeChanges(changes: EdgeChange<EdgeType>[]): void {
+  /**
+   * Apply and emit an edge changeset.
+   *
+   * @internal Store access is documented separately; use `NgFlowService` from app code.
+   */
+  emitEdgeChanges(changes: EdgeChange<EdgeType>[]): void {
     if (!changes?.length) return;
 
     // Apply middleware pipeline
@@ -885,7 +965,7 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
     this.setEdges(changeset.applyTo(this.edges()));
 
     if (this.debug()) {
-      console.log('Angular Flow: trigger edge changes', changes);
+      console.log('Angular Flow: queue edge changes', changes);
     }
 
     this.onEdgesChange?.(changeset);
@@ -894,23 +974,23 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
   addSelectedNodes(selectedNodeIds: string[]): void {
     if (this.multiSelectionActive()) {
       const nodeChanges = selectedNodeIds.map((nodeId) => selectionChange(nodeId, true));
-      this.triggerNodeChanges(nodeChanges);
+      this.emitNodeChanges(nodeChanges);
       return;
     }
 
-    this.triggerNodeChanges(getSelectionChanges(this.nodeLookup, new Set([...selectedNodeIds])));
-    this.triggerEdgeChanges(getSelectionChanges(this.edgeLookup));
+    this.emitNodeChanges(getSelectionChanges(this.nodeLookup, new Set([...selectedNodeIds])));
+    this.emitEdgeChanges(getSelectionChanges(this.edgeLookup));
   }
 
   addSelectedEdges(selectedEdgeIds: string[]): void {
     if (this.multiSelectionActive()) {
       const changedEdges = selectedEdgeIds.map((edgeId) => selectionChange(edgeId, true));
-      this.triggerEdgeChanges(changedEdges);
+      this.emitEdgeChanges(changedEdges);
       return;
     }
 
-    this.triggerEdgeChanges(getSelectionChanges(this.edgeLookup, new Set([...selectedEdgeIds])));
-    this.triggerNodeChanges(getSelectionChanges(this.nodeLookup, new Set()));
+    this.emitEdgeChanges(getSelectionChanges(this.edgeLookup, new Set([...selectedEdgeIds])));
+    this.emitNodeChanges(getSelectionChanges(this.nodeLookup, new Set()));
   }
 
   unselectNodesAndEdges(params: { nodes?: NodeType[]; edges?: EdgeType[] } = {}): void {
@@ -929,8 +1009,8 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
       edgeChanges.push(selectionChange(edge.id, false));
     }
 
-    this.triggerNodeChanges(nodeChanges);
-    this.triggerEdgeChanges(edgeChanges);
+    this.emitNodeChanges(nodeChanges);
+    this.emitEdgeChanges(edgeChanges);
   }
 
   // ── Viewport actions ──────────────────────────────────────────────────
@@ -1202,6 +1282,8 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
   }
 
   reset(): void {
+    this.nodeQueue.clear();
+    this.edgeQueue.clear();
     this.detachFlow();
     this.nodeLookup.clear();
     this.parentLookup.clear();
@@ -1370,8 +1452,8 @@ export class FlowStore<NodeType extends Node = Node, EdgeType extends Edge = Edg
       addSelectedEdges: (ids: string[]) => this.addSelectedEdges(ids),
       updateConnection: (conn: ConnectionState) => this.updateConnection(conn),
       cancelConnection: () => this.cancelConnection(),
-      triggerNodeChanges: (changes: NodeChange[]) => this.triggerNodeChanges(changes as NodeChange<NodeType>[]),
-      triggerEdgeChanges: (changes: EdgeChange[]) => this.triggerEdgeChanges(changes as EdgeChange<EdgeType>[]),
+      emitNodeChanges: (changes: NodeChange[]) => this.emitNodeChanges(changes as NodeChange<NodeType>[]),
+      emitEdgeChanges: (changes: EdgeChange[]) => this.emitEdgeChanges(changes as EdgeChange<EdgeType>[]),
     };
   }
 }

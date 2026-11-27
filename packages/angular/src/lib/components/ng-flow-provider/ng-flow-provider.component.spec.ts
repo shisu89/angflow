@@ -215,7 +215,7 @@ describe('NgFlowProviderComponent state sharing', () => {
     fixture.detectChanges();
 
     seen.length = 0;
-    store.triggerNodeChanges([{ id: 'n1', type: 'select', selected: true }]);
+    store.emitNodeChanges([{ id: 'n1', type: 'select', selected: true }]);
     expect(seen.length).toBe(1);
     expect(seen[0]).toBeInstanceOf(NodeChangeset);
   });

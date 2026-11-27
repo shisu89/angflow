@@ -268,7 +268,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
   addNodes(nodes: NodeType | NodeType[]): void {
     const toAdd = Array.isArray(nodes) ? nodes : [nodes];
     if (!toAdd.length) return;
-    this.store.triggerNodeChanges(toAdd.map((item) => addChange(item)));
+    this.store.emitNodeChanges(toAdd.map((item) => addChange(item)));
   }
 
   /**
@@ -310,7 +310,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
 
     // Always the immutable full path: a position-only changeset would otherwise
     // take the in-place fast path and mutate the host's own node object.
-    if (changes.length > 0) this.store.triggerNodeChanges(changes, { allowFastPath: false });
+    if (changes.length > 0) this.store.emitNodeChanges(changes, { allowFastPath: false });
   }
 
   /**
@@ -334,7 +334,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     const current = this.store.nodes().find((n) => n.id === id);
     if (!current) return;
     const nextData = typeof dataUpdate === 'function' ? dataUpdate(current) : dataUpdate;
-    this.store.triggerNodeChanges([
+    this.store.emitNodeChanges([
       options.replace
         ? dataChange<NodeType['data']>(id, nextData as NodeType['data'], true)
         : dataChange<NodeType['data']>(id, nextData),
@@ -523,7 +523,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     }
 
     if (children.length > 0) {
-      this.store.triggerNodeChanges(
+      this.store.emitNodeChanges(
         children.map((c) => ({
           id: c.id,
           type: 'replace',
@@ -540,7 +540,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     const restore = (): void => {
       const surviving = children.map((c) => this.getNode(c.id)).filter((n): n is NodeType => !!n);
       if (surviving.length === 0) return;
-      this.store.triggerNodeChanges(
+      this.store.emitNodeChanges(
         surviving.map((current) => ({
           id: current.id,
           type: 'replace',
@@ -587,7 +587,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     const current = this.store.nodes().find((n) => n.id === id);
     if (!current) return;
     const next = { ...current, collapsed } as NodeType;
-    this.store.triggerNodeChanges([{ id, type: 'replace', item: next }]);
+    this.store.emitNodeChanges([{ id, type: 'replace', item: next }]);
   }
 
   /** Flip a node's `collapsed` state. No-op for unknown ids. */
@@ -636,7 +636,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
       type: 'position' as const,
       position,
     }));
-    this.store.triggerNodeChanges(changes as NodeChange<NodeType>[]);
+    this.store.emitNodeChanges(changes as NodeChange<NodeType>[]);
     return Promise.resolve();
   }
 
@@ -819,7 +819,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
   addEdges(edges: EdgeType | EdgeType[]): void {
     const toAdd = Array.isArray(edges) ? edges : [edges];
     if (!toAdd.length) return;
-    this.store.triggerEdgeChanges(toAdd.map((item) => addChange(item)));
+    this.store.emitEdgeChanges(toAdd.map((item) => addChange(item)));
   }
 
   /**
@@ -853,7 +853,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
       }
     }
 
-    if (changes.length > 0) this.store.triggerEdgeChanges(changes);
+    if (changes.length > 0) this.store.emitEdgeChanges(changes);
   }
 
   /**
@@ -871,7 +871,7 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
     if (!current) return;
     const nextData = typeof dataUpdate === 'function' ? dataUpdate(current) : dataUpdate;
     type EdgeData = NonNullable<EdgeType['data']>;
-    this.store.triggerEdgeChanges([
+    this.store.emitEdgeChanges([
       options.replace
         ? dataChange<EdgeData>(id, nextData as EdgeData, true)
         : dataChange<EdgeData>(id, nextData as Partial<EdgeData>),
@@ -903,12 +903,12 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
 
       if (nodeIds && nodeIds.length > 0) {
         const changes = nodeIds.map((id) => ({ id, type: 'select' as const, selected: true }));
-        this.store.triggerNodeChanges(changes as NodeChange<NodeType>[]);
+        this.store.emitNodeChanges(changes as NodeChange<NodeType>[]);
       }
 
       if (edgeIds && edgeIds.length > 0) {
         const changes = edgeIds.map((id) => ({ id, type: 'select' as const, selected: true }));
-        this.store.triggerEdgeChanges(changes as EdgeChange<EdgeType>[]);
+        this.store.emitEdgeChanges(changes as EdgeChange<EdgeType>[]);
       }
     });
   }
@@ -1001,11 +1001,11 @@ export class NgFlowService<NodeType extends Node = Node, EdgeType extends Edge =
 
     if (matchingEdges.length > 0) {
       this.store.onEdgesDelete?.(matchingEdges);
-      this.store.triggerEdgeChanges(matchingEdges.map((e) => removeChange(e.id)));
+      this.store.emitEdgeChanges(matchingEdges.map((e) => removeChange(e.id)));
     }
     if (matchingNodes.length > 0) {
       this.store.onNodesDelete?.(matchingNodes);
-      this.store.triggerNodeChanges(matchingNodes.map((n) => removeChange(n.id)));
+      this.store.emitNodeChanges(matchingNodes.map((n) => removeChange(n.id)));
     }
     if (matchingNodes.length > 0 || matchingEdges.length > 0) {
       this.store.onDelete?.({ nodes: matchingNodes, edges: matchingEdges });

@@ -77,7 +77,7 @@ describe('edge renderer memoizes inputs and path per edge', () => {
     const bezier = vi.mocked(system.getBezierPath);
     bezier.mockClear();
 
-    store.triggerNodeChanges([
+    store.emitNodeChanges([
       { id: 'a', type: 'position', position: { x: 40, y: 80 }, dragging: true },
     ] as never);
 

@@ -8,8 +8,11 @@ import {
   getSelectionChanges,
   type NodeChange,
   type EdgeChange,
+  type InternalNodeBase,
+  type NodeLookup,
+  type EdgeLookup,
 } from '@angflow/system';
-import { applyDimensionChanges } from './changes';
+import { applyDimensionChanges, getElementsDiffChanges } from './changes';
 import type { Node, Edge } from '../types';
 
 // Array-in helpers over the upstream changeset API, so each case below reads as
@@ -345,5 +348,91 @@ describe('applyDimensionChanges', () => {
       dims([{ id: '1', type: 'dimensions', dimensions: { width: 7, height: 7 } }]),
     );
     expect(nodes[0].measured).toBeUndefined();
+  });
+});
+
+describe('getElementsDiffChanges', () => {
+  /** A minimal internal-node lookup: each entry wraps its user node in `internals.userNode`. */
+  function nodeLookupOf(nodes: Node[]): NodeLookup<InternalNodeBase<Node>> {
+    return new Map(
+      nodes.map((n) => [n.id, { ...n, measured: {}, internals: { positionAbsolute: n.position, z: 0, userNode: n } }]),
+    ) as NodeLookup<InternalNodeBase<Node>>;
+  }
+  function edgeLookupOf(edges: Edge[]): EdgeLookup<Edge> {
+    return new Map(edges.map((e) => [e.id, e]));
+  }
+
+  it('an add is a shallow clone of the new item', () => {
+    const a = makeNode('a');
+    const b = makeNode('b');
+    const changes = getElementsDiffChanges({ items: [a, b], lookup: nodeLookupOf([a]) });
+
+    expect(changes).toEqual([{ id: 'b', type: 'add', item: b }]);
+    const add = changes[0] as { item: Node };
+    expect(add.item).not.toBe(b);
+  });
+
+  it('a replace is {...item} when the identity differs', () => {
+    const a = makeNode('a');
+    const a2 = { ...a, data: { label: 'next' } };
+    const changes = getElementsDiffChanges({ items: [a2], lookup: nodeLookupOf([a]) });
+
+    expect(changes).toEqual([{ id: 'a', type: 'replace', item: a2 }]);
+    const replace = changes[0] as { item: Node };
+    expect(replace.item).not.toBe(a2);
+    expect(replace.item.data).toBe(a2.data);
+  });
+
+  it('identical identity gives no change', () => {
+    const a = makeNode('a');
+    const b = makeNode('b');
+    expect(getElementsDiffChanges({ items: [a, b], lookup: nodeLookupOf([a, b]) })).toEqual([]);
+  });
+
+  it('a lookup id missing from items gives remove', () => {
+    const a = makeNode('a');
+    const b = makeNode('b');
+    expect(getElementsDiffChanges({ items: [a], lookup: nodeLookupOf([a, b]) })).toEqual([{ id: 'b', type: 'remove' }]);
+  });
+
+  it('a reorder only gives no change', () => {
+    const a = makeNode('a');
+    const b = makeNode('b');
+    const c = makeNode('c');
+    expect(getElementsDiffChanges({ items: [c, a, b], lookup: nodeLookupOf([a, b, c]) })).toEqual([]);
+  });
+
+  it('undefined items diff as an empty list (every lookup id is removed)', () => {
+    const a = makeNode('a');
+    expect(getElementsDiffChanges({ items: undefined as Node[] | undefined, lookup: nodeLookupOf([a]) })).toEqual([
+      { id: 'a', type: 'remove' },
+    ]);
+  });
+
+  it('for a node lookup, compares against internals.userNode, not the internal node', () => {
+    const a = makeNode('a');
+    const lookup = nodeLookupOf([a]);
+    // The internal node is a different object from the user node it wraps.
+    expect(lookup.get('a')).not.toBe(a);
+
+    expect(getElementsDiffChanges({ items: [a], lookup })).toEqual([]);
+    // Passing the internal node itself is a different identity from userNode.
+    const internal = lookup.get('a') as unknown as Node;
+    expect(getElementsDiffChanges({ items: [internal], lookup })).toEqual([{ id: 'a', type: 'replace', item: internal }]);
+  });
+
+  it('for an edge lookup, compares against the edge itself', () => {
+    const e1 = makeEdge('e1', 'a', 'b');
+    const e2 = makeEdge('e2', 'b', 'c');
+    const e1b = { ...e1, label: 'x' };
+    const e3 = makeEdge('e3', 'a', 'c');
+    const changes = getElementsDiffChanges({ items: [e1b, e3], lookup: edgeLookupOf([e1, e2]) });
+
+    expect(changes).toEqual([
+      { id: 'e1', type: 'replace', item: e1b },
+      { id: 'e3', type: 'add', item: e3 },
+      { id: 'e2', type: 'remove' },
+    ]);
+    expect(getElementsDiffChanges({ items: [e1, e2], lookup: edgeLookupOf([e1, e2]) })).toEqual([]);
   });
 });
